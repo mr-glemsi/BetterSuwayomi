@@ -11,13 +11,20 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.statements.BatchUpdateStatement
 import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.batchUpsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.statements.toExecutable
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jsoup.Jsoup
+import suwayomi.tachidesk.global.model.table.GlobalMetaTable
 import suwayomi.tachidesk.manga.impl.track.tracker.DeletableTracker
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
@@ -50,8 +57,68 @@ import suwayomi.tachidesk.server.generated.BuildConfig
 import java.io.InputStream
 
 object Track {
+    internal const val SYNC_CHAPTERS_FROM_TRACKER_META_KEY = "webUI_syncChaptersFromTracker"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val logger = KotlinLogging.logger {}
+
+    internal fun isSyncChaptersFromTrackerEnabled(userId: Int): Boolean =
+        transaction {
+            GlobalMetaTable
+                .select(GlobalMetaTable.value)
+                .where {
+                    (GlobalMetaTable.user eq userId) and
+                        (GlobalMetaTable.key eq SYNC_CHAPTERS_FROM_TRACKER_META_KEY)
+                }.singleOrNull()
+                ?.get(GlobalMetaTable.value)
+                ?.equals("true", ignoreCase = true) == true
+        }
+
+    internal fun markChaptersReadUpTo(
+        userId: Int,
+        mangaId: Int,
+        lastChapterRead: Double,
+    ): Int {
+        if (lastChapterRead <= 0.0) {
+            return 0
+        }
+        val cutoff = lastChapterRead.toFloat()
+        return transaction {
+            val unreadIds =
+                ChapterTable
+                    .getWithUserData(userId)
+                    .select(ChapterTable.id)
+                    .where {
+                        (ChapterTable.manga eq mangaId) and
+                            (ChapterTable.chapter_number greater 0f) and
+                            (ChapterTable.chapter_number lessEq cutoff) and
+                            (ChapterUserTable.isRead.isNull() or (ChapterUserTable.isRead eq false))
+                    }.map { it[ChapterTable.id].value }
+
+            if (unreadIds.isEmpty()) {
+                return@transaction 0
+            }
+
+            unreadIds.chunked(500).forEach { chunk ->
+                ChapterUserTable.batchUpsert(chunk, ChapterUserTable.chapter, ChapterUserTable.user) { chapterId ->
+                    this[ChapterUserTable.user] = userId
+                    this[ChapterUserTable.chapter] = chapterId
+                    this[ChapterUserTable.isRead] = true
+                }
+            }
+            unreadIds.size
+        }
+    }
+
+    internal fun syncLocalChaptersFromTrackIfEnabled(
+        userId: Int,
+        mangaId: Int,
+        lastChapterRead: Double,
+    ): Int {
+        if (lastChapterRead <= 0.0 || !isSyncChaptersFromTrackerEnabled(userId)) {
+            return 0
+        }
+        return markChaptersReadUpTo(userId, mangaId, lastChapterRead)
+    }
 
     fun getTrackerList(userId: Int): List<TrackerDataClass> {
         val trackers = TrackerManager.services
@@ -207,6 +274,7 @@ object Track {
 
         tracker.bind(userId, track, hasReadChapters)
         val recordId = upsertTrackRecord(userId, track)
+        syncLocalChaptersFromTrackIfEnabled(userId, mangaId, track.last_chapter_read)
 
         var lastChapterRead: Double? = null
         var startDate: Long? = null
@@ -300,6 +368,7 @@ object Track {
         val track = recordDb.toTrack()
         tracker.refresh(userId, track)
         upsertTrackRecord(userId, track)
+        syncLocalChaptersFromTrackIfEnabled(userId, track.manga_id, track.last_chapter_read)
     }
 
     suspend fun unbind(

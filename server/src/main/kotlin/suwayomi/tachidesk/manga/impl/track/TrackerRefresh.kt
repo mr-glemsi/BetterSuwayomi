@@ -217,6 +217,7 @@ internal object TrackerRefresh {
             if (TrackRecordTable.columns.any { current[it] != original[it] }) return@transaction false
             remote.id = recordId
             Track.updateTrackRecord(userId, remote)
+            Track.syncLocalChaptersFromTrackIfEnabled(userId, remote.manga_id, remote.last_chapter_read)
             true
         }
     }
