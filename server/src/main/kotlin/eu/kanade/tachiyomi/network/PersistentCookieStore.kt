@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.network
 
 import android.content.Context
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -40,8 +41,8 @@ class PersistentCookieStore(
                             cookies
                                 .mapNotNull { Cookie.parse(url, it) }
                                 .filter { !it.hasExpired() }
-                                .groupBy { it.domain }
-                                .mapValues { it.value.distinctBy { it.name } }
+                                .groupBy { it.domain.lowercase() }
+                                .mapValues { it.value.distinctBy { c -> c.name to c.path } }
                         nonExpiredCookies.forEach { (domain, cookies) ->
                             cookieMap[domain] = cookies
                             domainsToSave.add(domain)
@@ -75,19 +76,45 @@ class PersistentCookieStore(
             val domainsToSave = mutableSetOf<String>()
             // Append or replace the cookies for each domain in one disk flush.
             for (cookie in cookies) {
-                val cookiesForDomain = cookieMap[cookie.domain].orEmpty().toMutableList()
-                // Find a cookie with the same name. Replace it if found, otherwise add a new one.
-                val pos = cookiesForDomain.indexOfFirst { it.name == cookie.name }
-                if (pos == -1) {
-                    cookiesForDomain.add(cookie)
-                } else {
-                    cookiesForDomain[pos] = cookie
-                }
-                cookieMap[cookie.domain] = cookiesForDomain
-                domainsToSave.add(cookie.domain)
+                upsertCookieLocked(cookie, domainsToSave)
             }
 
             saveToDisk(domainsToSave.toSet(), synchronous)
+        }
+    }
+
+    private fun wwwAlias(domain: String): String = if (domain.startsWith("www.")) domain.removePrefix("www.") else "www.$domain"
+
+    private fun upsertCookieLocked(
+        cookie: Cookie,
+        domainsToSave: MutableSet<String>,
+    ) {
+        val domain = cookie.domain.lowercase()
+        val cookiesForDomain = cookieMap[domain].orEmpty().toMutableList()
+        // Find a cookie with the same name and path. Replace it if found, otherwise add a new one.
+        val pos = cookiesForDomain.indexOfFirst { it.name == cookie.name && it.path == cookie.path }
+        if (pos == -1) {
+            cookiesForDomain.add(cookie)
+        } else {
+            cookiesForDomain[pos] = cookie
+        }
+        cookieMap[domain] = cookiesForDomain
+        domainsToSave.add(domain)
+
+        if (cookie.name in CloudflareInterceptor.COOKIE_NAMES) {
+            val aliasDomain = wwwAlias(domain)
+            val aliasCookies = cookieMap[aliasDomain]
+            if (aliasCookies != null) {
+                val filtered = aliasCookies.filterNot { it.name == cookie.name }
+                if (filtered.size != aliasCookies.size) {
+                    if (filtered.isEmpty()) {
+                        cookieMap.remove(aliasDomain)
+                    } else {
+                        cookieMap[aliasDomain] = filtered
+                    }
+                    domainsToSave.add(aliasDomain)
+                }
+            }
         }
     }
 
@@ -124,7 +151,16 @@ class PersistentCookieStore(
                         host.endsWith(".$key") ||
                         (key.startsWith("www.") && host == key.removePrefix("www."))
                 }.flatMap { it.value }
-                .filter { !it.hasExpired() }
+                .filter { !it.hasExpired() && (!it.secure || url.isHttps) && it.matchesPath(url.encodedPath) }
+                .groupBy { it.name }
+                .values
+                .map { candidates ->
+                    candidates.maxWith(
+                        compareBy<Cookie> { it.domain.equals(host, ignoreCase = true) }
+                            .thenBy { it.path.length }
+                            .thenBy { it.expiresAt },
+                    )
+                }
         }
 
     override fun add(
@@ -132,17 +168,10 @@ class PersistentCookieStore(
         cookie: HttpCookie,
     ) {
         lock.withLock {
-            val cookie = cookie.toCookie(uri?.host) ?: return@withLock
-            val cookiesForDomain = cookieMap[cookie.domain].orEmpty().toMutableList()
-            // Find a cookie with the same name. Replace it if found, otherwise add a new one.
-            val pos = cookiesForDomain.indexOfFirst { it.name == cookie.name }
-            if (pos == -1) {
-                cookiesForDomain.add(cookie)
-            } else {
-                cookiesForDomain[pos] = cookie
-            }
-            cookieMap[cookie.domain] = cookiesForDomain
-            saveToDisk(setOf(cookie.domain))
+            val parsedCookie = cookie.toCookie(uri?.host) ?: return@withLock
+            val domainsToSave = mutableSetOf<String>()
+            upsertCookieLocked(parsedCookie, domainsToSave)
+            saveToDisk(domainsToSave.toSet())
         }
     }
 
@@ -157,7 +186,7 @@ class PersistentCookieStore(
 
     fun getStoredCookies(): List<Cookie> =
         lock.withLock {
-            cookieMap.values.flatMap { it }
+            cookieMap.values.flatten().filter { !it.hasExpired() }
         }
 
     override fun getURIs(): List<URI> =
@@ -223,6 +252,13 @@ class PersistentCookieStore(
     }
 
     private fun Cookie.hasExpired() = System.currentTimeMillis() >= expiresAt
+
+    private fun Cookie.matchesPath(urlPath: String): Boolean {
+        val cookiePath = path
+        if (urlPath == cookiePath) return true
+        return urlPath.startsWith(cookiePath) &&
+            (cookiePath.endsWith("/") || urlPath.getOrNull(cookiePath.length) == '/')
+    }
 
     private fun HttpCookie.toCookie(urlDomain: String?): Cookie? {
         return Cookie

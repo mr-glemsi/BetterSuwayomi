@@ -1,3 +1,51 @@
+# BetterSuwayomi
+
+[![Latest Release](https://img.shields.io/github/v/release/mr-glemsi/Suwayomi-Server?label=download&color=ff7a1a)](https://github.com/mr-glemsi/Suwayomi-Server/releases/latest)
+[![BetterSuwayomi WebUI](https://img.shields.io/badge/WebUI-BetterSuwayomi-ff7a1a)](https://github.com/mr-glemsi/Suwayomi-WebUI)
+
+**BetterSuwayomi** is a customized fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/Suwayomi-WebUI), adding quality-of-life features, readable themes, a multilingual Ember Orange desktop launcher, and an isolated Windows installer that runs side-by-side with original Suwayomi without conflicts.
+
+## What's New in BetterSuwayomi
+
+- **Unified Discover Page & Smarter Search**
+  - Browse series from your extensions in a single **Discover** feed with filters.
+  - Groups matching titles across multiple extensions into one entry so you can choose your preferred source directly.
+  - Improved **Global Search** matching so results are easier to find.
+- **Extensions Made Easier**
+  - Pin **favorite extensions** and filter extension lists quickly.
+  - Export and restore your installed extension list via a **JSON backup file** (package metadata only).
+- **Built-In Cloudflare Helper**
+  - Dedicated **Cloudflare** page to scan source reachability and clear checks in an integrated WebView window.
+  - Automatically groups duplicate multi-language entries sharing the same site domain into one card (e.g., `TR, EN, +8`) so you only verify each site once.
+  - Hardened cookie persistence, Chromium User-Agent synchronization, and WebView cookie flushing so cleared sources stay unlocked more reliably.
+- **Better Tracking & Library Updates**
+  - Refresh library updates and linked trackers (AniList, MyAnimeList, etc.) together from one dialog.
+  - Optional **Tracking** setting *(disabled by default)* to mark local numbered chapters as read up to your tracker's chapter count on bind/sync, without erasing bookmarks, reading history timestamps, or higher local progress.
+- **Cleaner Design & Readable Themes**
+  - Added the **Ember Orange** theme and custom BetterSuwayomi icons.
+  - Recalibrated contrast and saturation across all **14 light and dark themes** and refined unread cover badges and continue-reading buttons.
+- **Reading & History Extras**
+  - Added **Clear History** to remove reading history entries while preserving chapter read status.
+  - Refined reader layout options and added an estimated next-chapter release indicator.
+- **Multi-Language Support & Desktop Launcher**
+  - Full **Turkish** localization alongside updated **English** translations in the WebUI.
+  - Native Darklaf **Ember Orange** desktop launcher matching upstream Suwayomi's layout with automatic system-language detection across **34 languages**.
+- **Completely Isolated from Original Suwayomi**
+  - Installs cleanly into `C:\Program Files\BetterSuwayomi` with its own Start Menu/Desktop shortcuts, data folder, and port (`24567`), leaving an existing original Suwayomi install (`Suwayomi-Server`, port `4567`) untouched.
+
+## Quick Download
+
+Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/Suwayomi-Server/releases/latest)**:
+
+- **`BetterSuwayomi-v1.0.0-win-x64.msi`** *(Recommended for Windows)* — Self-contained Windows installer with bundled Java 25 runtime, server, multilingual Ember Orange launcher, and BetterSuwayomi WebUI. Opens at `http://127.0.0.1:24567`.
+- **`BetterSuwayomi-v1.0.0-win-x64.zip`** *(Windows Portable)* — Extract and run `BetterSuwayomi.exe` (requires Java 21+).
+- **`BetterSuwayomi-Server-v1.0.0.jar`** *(Linux / macOS / Manual Setup)* — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.0.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/Suwayomi-WebUI/releases/latest)** in your `webUI` folder with `server.webUIFlavor = CUSTOM` in `server.conf`.
+
+---
+
+## Upstream Suwayomi-Server Documentation
+
+> The section below is preserved from upstream [Suwayomi/Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) for technical reference, credits, and licensing.
 
 | Build                                                                                         | Stable                                                                                                                                                                   | Preview                                                                                                                                                                                                                                           | Support Server |
 |-----------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|

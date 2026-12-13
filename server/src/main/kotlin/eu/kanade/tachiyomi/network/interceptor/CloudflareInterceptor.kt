@@ -46,6 +46,7 @@ class CloudflareInterceptor(
     private val setUserAgent: (String) -> Unit,
 ) : Interceptor {
     private val logger = KotlinLogging.logger {}
+    private val network: NetworkHelper by injectLazy()
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
@@ -64,9 +65,36 @@ class CloudflareInterceptor(
             return originalResponse
         }
 
+        var currentRequest = originalRequest
+        var currentResponse = originalResponse
+        val hasClearance =
+            network.cookieStore.get(currentRequest.url).any { it.name in COOKIE_NAMES }
+        val syncedUserAgent = network.defaultUserAgentProvider()
+        if (hasClearance &&
+            syncedUserAgent.isNotBlank() &&
+            currentRequest.header("User-Agent") != syncedUserAgent
+        ) {
+            logger.debug { "Retrying request with synced Chromium User-Agent after Cloudflare challenge" }
+            currentResponse.close()
+            currentRequest =
+                currentRequest
+                    .newBuilder()
+                    .header("User-Agent", syncedUserAgent)
+                    .build()
+            currentResponse = chain.proceed(currentRequest)
+            if (!isCloudflareChallenge(
+                    currentResponse.code,
+                    currentResponse.header("Server"),
+                    currentResponse.header("cf-mitigated"),
+                )
+            ) {
+                return currentResponse
+            }
+        }
+
         if (!serverConfig.flareSolverrEnabled.value) {
-            originalResponse.close()
-            val url = originalRequest.url.toString()
+            currentResponse.close()
+            val url = currentRequest.url.toString()
             throw CloudflareChallengeException(
                 url = url,
                 message = "Cloudflare verification required. Open in WebView: $url",
@@ -78,11 +106,11 @@ class CloudflareInterceptor(
         val flareResponseFallback = serverConfig.flareSolverrAsResponseFallback.value
 
         return try {
-            originalResponse.close()
-            resolveCloudflare(chain, originalRequest, originalResponse, flareResponseFallback)
+            currentResponse.close()
+            resolveCloudflare(chain, currentRequest, currentResponse, flareResponseFallback)
         } catch (e: Exception) {
             // Because OkHttp's enqueue only handles IOExceptions, wrap the exception so that we don't crash the entire app
-            val url = originalRequest.url.toString()
+            val url = currentRequest.url.toString()
             throw CloudflareChallengeException(
                 url = url,
                 message = "Cloudflare verification failed (${e.message ?: e::class.simpleName}). Open in WebView: $url",

@@ -11,6 +11,7 @@ import android.app.Application
 import android.content.Context
 import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import okhttp3.Cookie
 import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Request
@@ -24,6 +25,7 @@ import suwayomi.tachidesk.test.ApplicationTest
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.lang.reflect.Proxy
+import java.net.URI
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -134,6 +136,90 @@ class CloudflareInterceptorTest : ApplicationTest() {
                     remove("user_agent")
                 }
             }.commit()
+        }
+    }
+
+    @Test
+    fun `retries once with synced Chromium User-Agent when clearance cookie is present`() {
+        val network = Injekt.get<NetworkHelper>()
+        val previousUa = network.defaultUserAgentProvider()
+        val syncedUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/147.0.0.0 Safari/537.36"
+        val host = "ua-retry.example.org"
+
+        try {
+            serverConfig.flareSolverrEnabled.value = false
+            network.setUserAgent(syncedUa)
+            network.cookieStore.addAllBatch(
+                listOf(
+                    Cookie
+                        .Builder()
+                        .name("cf_clearance")
+                        .value("valid_clearance")
+                        .domain(host)
+                        .path("/")
+                        .secure()
+                        .expiresAt(System.currentTimeMillis() + 60_000)
+                        .build(),
+                ),
+                synchronous = true,
+            )
+
+            val interceptor = CloudflareInterceptor {}
+            val initialRequest =
+                Request
+                    .Builder()
+                    .url("https://$host/manga")
+                    .header("User-Agent", "CustomOldAgent/1.0")
+                    .build()
+            val seenUserAgents = mutableListOf<String?>()
+            val chain =
+                Proxy.newProxyInstance(
+                    Interceptor.Chain::class.java.classLoader,
+                    arrayOf(Interceptor.Chain::class.java),
+                ) { _, method, args ->
+                    when (method.name) {
+                        "request" -> {
+                            initialRequest
+                        }
+
+                        "proceed" -> {
+                            val req = args[0] as Request
+                            val ua = req.header("User-Agent")
+                            seenUserAgents.add(ua)
+                            if (ua == syncedUa) {
+                                Response
+                                    .Builder()
+                                    .request(req)
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(200)
+                                    .message("OK")
+                                    .body("ok".toResponseBody())
+                                    .build()
+                            } else {
+                                Response
+                                    .Builder()
+                                    .request(req)
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(403)
+                                    .message("Forbidden")
+                                    .header("Server", "cloudflare")
+                                    .body("cf challenge".toResponseBody())
+                                    .build()
+                            }
+                        }
+
+                        else -> {
+                            throw UnsupportedOperationException("Unexpected call: ${method.name}")
+                        }
+                    }
+                } as Interceptor.Chain
+
+            val response = interceptor.intercept(chain)
+            assertEquals(200, response.code)
+            assertEquals(listOf<String?>("CustomOldAgent/1.0", syncedUa), seenUserAgents)
+        } finally {
+            network.cookieStore.remove(URI("https://$host"))
+            network.setUserAgent(previousUa)
         }
     }
 }

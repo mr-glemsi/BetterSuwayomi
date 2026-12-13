@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import okhttp3.Response
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -28,6 +29,7 @@ import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
+import suwayomi.tachidesk.global.impl.WebView
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.queries.filter.BooleanFilter
 import suwayomi.tachidesk.graphql.queries.filter.ContentWarningFilter
@@ -79,10 +81,56 @@ data class SourceCloudflareCheckType(
 )
 
 class SourceQuery {
+    private fun classifyProbeResponse(
+        sourceId: Long,
+        targetUrl: String,
+        response: Response,
+        hasClearance: Boolean,
+    ): SourceCloudflareCheckType =
+        when {
+            CloudflareInterceptor.isCloudflareChallenge(
+                response.code,
+                response.header("Server"),
+                response.header("cf-mitigated"),
+            ) -> {
+                SourceCloudflareCheckType(
+                    sourceId = sourceId,
+                    url = targetUrl,
+                    status = SourceCloudflareStatus.CLOUDFLARE_REQUIRED,
+                    httpCode = response.code,
+                    hasClearanceCookie = hasClearance,
+                    message = "Cloudflare verification required (HTTP ${response.code})",
+                )
+            }
+
+            response.isSuccessful -> {
+                SourceCloudflareCheckType(
+                    sourceId = sourceId,
+                    url = targetUrl,
+                    status = SourceCloudflareStatus.OK,
+                    httpCode = response.code,
+                    hasClearanceCookie = hasClearance,
+                )
+            }
+
+            else -> {
+                SourceCloudflareCheckType(
+                    sourceId = sourceId,
+                    url = targetUrl,
+                    status = SourceCloudflareStatus.ERROR,
+                    httpCode = response.code,
+                    hasClearanceCookie = hasClearance,
+                    message = "HTTP ${response.code} ${response.message}".trim(),
+                )
+            }
+        }
+
     @RequireAuth
     fun checkSourceCloudflareStatus(sourceId: Long): CompletableFuture<SourceCloudflareCheckType> =
         future {
             withContext(Dispatchers.IO) {
+                WebView.awaitPendingFlush()
+
                 val source =
                     GetSource.getSourceOrNull(sourceId) as? HttpSource
                         ?: return@withContext SourceCloudflareCheckType(
@@ -127,48 +175,42 @@ class SourceQuery {
                         .build()
 
                 try {
-                    probeClient.newCall(request).execute().use { response ->
-                        val hasClearanceAfter =
-                            (network.cookieStore.get(response.request.url) + network.cookieStore.get(httpUrl))
-                                .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
-                        when {
-                            CloudflareInterceptor.isCloudflareChallenge(
-                                response.code,
-                                response.header("Server"),
-                                response.header("cf-mitigated"),
-                            ) -> {
-                                SourceCloudflareCheckType(
-                                    sourceId = sourceId,
-                                    url = targetUrl,
-                                    status = SourceCloudflareStatus.CLOUDFLARE_REQUIRED,
-                                    httpCode = response.code,
-                                    hasClearanceCookie = hasClearanceAfter,
-                                    message = "Cloudflare verification required (HTTP ${response.code})",
-                                )
-                            }
-
-                            response.isSuccessful -> {
-                                SourceCloudflareCheckType(
-                                    sourceId = sourceId,
-                                    url = targetUrl,
-                                    status = SourceCloudflareStatus.OK,
-                                    httpCode = response.code,
-                                    hasClearanceCookie = hasClearanceAfter,
-                                )
-                            }
-
-                            else -> {
-                                SourceCloudflareCheckType(
-                                    sourceId = sourceId,
-                                    url = targetUrl,
-                                    status = SourceCloudflareStatus.ERROR,
-                                    httpCode = response.code,
-                                    hasClearanceCookie = hasClearanceAfter,
-                                    message = "HTTP ${response.code} ${response.message}".trim(),
-                                )
+                    val syncedUa = network.defaultUserAgentProvider()
+                    val firstResult =
+                        probeClient.newCall(request).execute().use { response ->
+                            val hasClearanceAfter =
+                                (network.cookieStore.get(response.request.url) + network.cookieStore.get(httpUrl))
+                                    .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                            val sentUa = response.request.header("User-Agent")
+                            val shouldRetryWithSyncedUa =
+                                (
+                                    CloudflareInterceptor.isCloudflareChallenge(
+                                        response.code,
+                                        response.header("Server"),
+                                        response.header("cf-mitigated"),
+                                    ) ||
+                                        response.code == 403
+                                ) &&
+                                    hasClearanceAfter &&
+                                    syncedUa.isNotBlank() &&
+                                    sentUa != syncedUa
+                            if (shouldRetryWithSyncedUa) {
+                                null
+                            } else {
+                                classifyProbeResponse(sourceId, targetUrl, response, hasClearanceAfter)
                             }
                         }
-                    }
+
+                    firstResult
+                        ?: probeClient
+                            .newCall(request.newBuilder().header("User-Agent", syncedUa).build())
+                            .execute()
+                            .use { retryResponse ->
+                                val hasClearanceAfter =
+                                    (network.cookieStore.get(retryResponse.request.url) + network.cookieStore.get(httpUrl))
+                                        .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                                classifyProbeResponse(sourceId, targetUrl, retryResponse, hasClearanceAfter)
+                            }
                 } catch (e: Exception) {
                     SourceCloudflareCheckType(
                         sourceId = sourceId,

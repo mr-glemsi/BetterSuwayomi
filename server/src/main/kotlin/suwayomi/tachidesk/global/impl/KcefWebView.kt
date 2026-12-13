@@ -72,6 +72,7 @@ class KcefWebView {
     private val frameRequests = Channel<Unit>(Channel.CONFLATED)
     private val kcefClient: CefClient
     private val browser: CefBrowser
+    private val initLock = Any()
     private var width = 1000
     private var height = 1000
     private var initialized = false
@@ -143,9 +144,21 @@ class KcefWebView {
 
     private inner class LifeSpanHandler : CefLifeSpanHandlerAdapter() {
         override fun onAfterCreated(browser: CefBrowser) {
+            val finishInit = {
+                val urlToLoad =
+                    synchronized(initLock) {
+                        initialized = true
+                        initialUrl.also { initialUrl = null }
+                    }
+                urlToLoad?.let {
+                    logger.info { "Late-load URL $it" }
+                    browser.loadURL(it)
+                }
+            }
             browser.devToolsClient.executeDevToolsMethod("Browser.getVersion", "{}").whenComplete { res, ex ->
                 if (ex != null || res.isNullOrBlank()) {
                     logger.warn(ex) { "Failed to query browser version for User-Agent sync" }
+                    finishInit()
                 } else {
                     try {
                         val rawUa =
@@ -157,24 +170,26 @@ class KcefWebView {
                         if (!rawUa.isNullOrBlank()) {
                             val realUa = rawUa.replace("HeadlessChrome/", "Chrome/")
                             logger.info { "Syncing Chromium User-Agent: $realUa" }
-                            if (rawUa != realUa) {
-                                browser.devToolsClient.executeDevToolsMethod(
-                                    "Emulation.setUserAgentOverride",
-                                    """{"userAgent":${JsonPrimitive(realUa)}}""",
-                                )
-                            }
                             networkHelper.setUserAgent(realUa)
+                            if (rawUa != realUa) {
+                                browser.devToolsClient
+                                    .executeDevToolsMethod(
+                                        "Emulation.setUserAgentOverride",
+                                        """{"userAgent":${JsonPrimitive(realUa)}}""",
+                                    ).whenComplete { _, overrideEx ->
+                                        if (overrideEx != null) {
+                                            logger.warn(overrideEx) { "Failed to override WebView User-Agent" }
+                                        }
+                                        finishInit()
+                                    }
+                                return@whenComplete
+                            }
                         }
                     } catch (e: Exception) {
                         logger.warn(e) { "Failed to parse Browser.getVersion response" }
                     }
+                    finishInit()
                 }
-                initialized = true
-                initialUrl?.let {
-                    logger.info { "Late-load URL $it" }
-                    browser.loadURL(it)
-                }
-                initialUrl = null
             }
         }
     }
@@ -390,10 +405,17 @@ class KcefWebView {
     }
 
     fun loadUrl(url: String) {
-        if (initialized) {
+        val shouldLoadNow =
+            synchronized(initLock) {
+                if (initialized) {
+                    true
+                } else {
+                    initialUrl = url
+                    false
+                }
+            }
+        if (shouldLoadNow) {
             browser.loadURL(url)
-        } else {
-            initialUrl = url
         }
     }
 
