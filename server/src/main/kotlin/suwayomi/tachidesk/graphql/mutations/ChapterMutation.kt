@@ -8,6 +8,7 @@ import org.jetbrains.exposed.v1.core.LikePattern
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.like
 import org.jetbrains.exposed.v1.core.or
@@ -16,6 +17,7 @@ import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.upsert
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.types.ChapterMetaType
@@ -170,6 +172,57 @@ class ChapterMutation {
         return UpdateChaptersPayload(
             clientMutationId = clientMutationId,
             chapters = chapters,
+        )
+    }
+
+    data class ClearHistoryInput(
+        val clientMutationId: String? = null,
+        val chapterIds: List<Int>? = null,
+    )
+
+    data class ClearHistoryPayload(
+        val clientMutationId: String?,
+        val clearedCount: Int,
+    )
+
+    @RequireAuth
+    fun clearHistory(
+        @GraphQLIgnore
+        userId: Int,
+        input: ClearHistoryInput? = null,
+    ): ClearHistoryPayload {
+        val ids = input?.chapterIds
+        if (ids != null && ids.isEmpty()) {
+            return ClearHistoryPayload(clientMutationId = input.clientMutationId, clearedCount = 0)
+        }
+
+        val clearedCount =
+            transaction {
+                if (ids != null) {
+                    ids
+                        .distinct()
+                        .chunked(500)
+                        .sumOf { chunk ->
+                            ChapterUserTable.update({
+                                (ChapterUserTable.user eq userId) and
+                                    (ChapterUserTable.chapter inList chunk) and
+                                    (ChapterUserTable.lastReadAt greater 0L)
+                            }) {
+                                it[lastReadAt] = 0L
+                            }
+                        }
+                } else {
+                    ChapterUserTable.update({
+                        (ChapterUserTable.user eq userId) and (ChapterUserTable.lastReadAt greater 0L)
+                    }) {
+                        it[lastReadAt] = 0L
+                    }
+                }
+            }
+
+        return ClearHistoryPayload(
+            clientMutationId = input?.clientMutationId,
+            clearedCount = clearedCount,
         )
     }
 
