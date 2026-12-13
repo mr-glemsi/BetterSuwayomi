@@ -74,12 +74,12 @@ class UpdaterTest : ApplicationTest() {
     }
 
     @Test
-    fun `manual library update recognizes read flags and timestamps`() {
+    fun `manual library update includes every reading state`() {
         checkNotStartedFilter(automatedUpdate = false, namedCategory = false)
     }
 
     @Test
-    fun `explicit category update still applies the not started filter`() {
+    fun `manual category update includes unstarted series`() {
         checkNotStartedFilter(automatedUpdate = false, namedCategory = true)
     }
 
@@ -160,7 +160,7 @@ class UpdaterTest : ApplicationTest() {
                 val expectedIds =
                     fixtures
                         .filter { (_, initialized, timestamp, readChapters) ->
-                            !skipNotStarted || !initialized || timestamp == 1L || readChapters > 0
+                            !automatedUpdate || !skipNotStarted || !initialized || timestamp == 1L || readChapters > 0
                         }.map { it.id }
                         .toSet()
                 updater.reset()
@@ -204,9 +204,10 @@ class UpdaterTest : ApplicationTest() {
     private fun queueAndWait(
         categories: List<CategoryDataClass>,
         count: Int,
+        automated: Boolean = false,
     ): UpdateUpdates {
         updater.reset()
-        updater.addCategoriesToUpdateQueue(1, categories, clear = true, forceAll = false, automatedUpdate = false)
+        updater.addCategoriesToUpdateQueue(1, categories, clear = true, forceAll = false, automatedUpdate = automated)
         return awaitUpdate(count)
     }
 
@@ -249,11 +250,11 @@ class UpdaterTest : ApplicationTest() {
         val listed = CategoryManga.getCategoryMangaList(1, category.id).first { it.id == unread }
         assertEquals(null, listed.lastReadAt)
         assertEquals(listed.chapterCount, listed.unreadCount)
-        assertEquals(setOf(started), queueAndWait(listOf(category), 2).mangaUpdates.map { it.manga.id }.toSet())
+        assertEquals(setOf(started), queueAndWait(listOf(category), 2, automated = true).mangaUpdates.map { it.manga.id }.toSet())
     }
 
     @Test
-    fun `read flags do not bypass category completed unread or source update filters`() {
+    fun `manual skips only completed while scheduled refresh honors exclusions`() {
         userSettings.set(1, userConfig.excludeNotStarted, true)
         val included = Category.createCategory(1, "Included updates")
         val excluded = Category.createCategory(1, "Excluded updates")
@@ -274,12 +275,18 @@ class UpdaterTest : ApplicationTest() {
                     it[updateStrategy] = UpdateStrategy.entries.first { strategy -> strategy != UpdateStrategy.ALWAYS_UPDATE }.name
                 }
             }
+            val categories = listOf(Category.getCategoryById(1, included)!!, Category.getCategoryById(1, excluded)!!)
+            userSettings.set(1, userConfig.excludeUnreadChapters, true)
+            val manual = queueAndWait(categories, ids.size)
+            assertEquals((ids - completed).toSet(), manual.mangaUpdates.map { it.manga.id }.toSet())
+            assertEquals(1, manual.skippedMangasCount)
+            assertEquals(0, manual.skippedCategoriesCount)
             userSettings.set(1, userConfig.excludeCompleted, true)
             userSettings.set(1, userConfig.excludeUnreadChapters, true)
             for (skip in listOf(true, false)) {
                 userSettings.set(1, userConfig.excludeNotStarted, skip)
                 val status =
-                    queueAndWait(listOf(Category.getCategoryById(1, included)!!, Category.getCategoryById(1, excluded)!!), ids.size)
+                    queueAndWait(categories, ids.size, automated = true)
                 assertEquals(setOf(started), status.mangaUpdates.map { it.manga.id }.toSet())
                 assertEquals(4, status.skippedMangasCount)
             }
@@ -318,10 +325,10 @@ class UpdaterTest : ApplicationTest() {
         GetSource.registerSource(testSourceId to source)
         val category = Category.getDefaultCategory(1)!!
         val status = queueAndWait(listOf(category), 2)
-        assertEquals(listOf(started), status.mangaUpdates.map { it.manga.id })
-        assertEquals(JobStatus.COMPLETE, status.mangaUpdates.single().status)
+        assertEquals(setOf(started, unread), status.mangaUpdates.map { it.manga.id }.toSet())
+        assertTrue(status.mangaUpdates.all { it.status == JobStatus.COMPLETE })
         coVerify(exactly = 1) { source.getMangaUpdate(match { it.url == "Read flags" }, any(), false, true) }
-        coVerify(exactly = 0) { source.getMangaUpdate(match { it.url == "Never started" }, any(), any(), any()) }
+        coVerify(exactly = 1) { source.getMangaUpdate(match { it.url == "Never started" }, any(), any(), any()) }
         transaction {
             assertEquals(
                 setOf(37f, 38f, 39f),
@@ -332,7 +339,7 @@ class UpdaterTest : ApplicationTest() {
                     }.map { it[ChapterTable.chapter_number] }
                     .toSet(),
             )
-            assertEquals(1L, ChapterTable.selectAll().where { ChapterTable.manga eq unread }.count())
+            assertEquals(3L, ChapterTable.selectAll().where { ChapterTable.manga eq unread }.count())
             assertEquals(
                 0L,
                 ChapterUserTable
@@ -344,8 +351,8 @@ class UpdaterTest : ApplicationTest() {
         }
         coEvery { source.getMangaUpdate(any(), any(), any(), any()) } throws IllegalStateException("Comix verification required")
         val failed = queueAndWait(listOf(category), 2)
-        assertEquals(listOf(started), failed.mangaUpdates.map { it.manga.id })
-        assertEquals(JobStatus.FAILED, failed.mangaUpdates.single().status)
+        assertEquals(setOf(started, unread), failed.mangaUpdates.map { it.manga.id }.toSet())
+        assertTrue(failed.mangaUpdates.all { it.status == JobStatus.FAILED })
     }
 
     private fun getChapterId(mangaId: Int): Int =

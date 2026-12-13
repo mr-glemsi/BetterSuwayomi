@@ -155,8 +155,13 @@ class MangaBaka(
     override suspend fun refresh(
         userId: Int,
         track: Track,
-    ): Track {
-        val remoteTrack = api(userId).findLibManga(track) ?: throw Exception("Could not find manga")
+    ): Track = pull(userId, track) ?: throw Exception("Could not find manga")
+
+    override suspend fun pull(
+        userId: Int,
+        track: Track,
+    ): Track? {
+        val remoteTrack = api(userId).findLibManga(track) ?: return null
         track.copyPersonalFrom(remoteTrack)
         track.remote_id = remoteTrack.remote_id
         track.title = remoteTrack.title

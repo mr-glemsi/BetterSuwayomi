@@ -70,6 +70,12 @@ abstract class Tracker(
         track: Track,
     ): Track
 
+    // Bulk refresh must never create a list entry or send local progress.
+    open suspend fun pull(
+        userId: Int,
+        track: Track,
+    ): Track? = refresh(userId, track)
+
     open fun authUrl(): String? = null
 
     open suspend fun authCallback(

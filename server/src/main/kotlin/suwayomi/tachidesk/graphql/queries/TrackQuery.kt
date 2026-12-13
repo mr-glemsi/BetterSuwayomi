@@ -40,7 +40,9 @@ import suwayomi.tachidesk.graphql.types.TrackRecordNodeList
 import suwayomi.tachidesk.graphql.types.TrackRecordType
 import suwayomi.tachidesk.graphql.types.TrackSearchType
 import suwayomi.tachidesk.graphql.types.TrackerNodeList
+import suwayomi.tachidesk.graphql.types.TrackerRefreshStatus
 import suwayomi.tachidesk.graphql.types.TrackerType
+import suwayomi.tachidesk.manga.impl.track.TrackerRefresh
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
 import suwayomi.tachidesk.manga.model.table.insertAll
@@ -48,6 +50,11 @@ import suwayomi.tachidesk.server.JavalinSetup.future
 import java.util.concurrent.CompletableFuture
 
 class TrackQuery {
+    @RequireAuth
+    fun trackerRefreshStatus(
+        @GraphQLIgnore userId: Int,
+    ): TrackerRefreshStatus = TrackerRefresh.queue.status(userId)
+
     @RequireAuth
     fun tracker(
         dataFetchingEnvironment: DataFetchingEnvironment,

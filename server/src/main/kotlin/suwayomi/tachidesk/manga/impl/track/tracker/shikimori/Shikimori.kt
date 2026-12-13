@@ -118,12 +118,16 @@ class Shikimori(
     override suspend fun refresh(
         userId: Int,
         track: Track,
-    ): Track {
-        api(userId).findLibManga(track, getUsername(userId))?.let { remoteTrack ->
-            track.library_id = remoteTrack.library_id
-            track.copyPersonalFrom(remoteTrack)
-            track.total_chapters = remoteTrack.total_chapters
-        } ?: throw Exception("Could not find manga")
+    ): Track = pull(userId, track) ?: throw Exception("Could not find manga")
+
+    override suspend fun pull(
+        userId: Int,
+        track: Track,
+    ): Track? {
+        val remoteTrack = api(userId).findLibManga(track, getUsername(userId)) ?: return null
+        track.library_id = remoteTrack.library_id
+        track.copyPersonalFrom(remoteTrack)
+        track.total_chapters = remoteTrack.total_chapters
         return track
     }
 

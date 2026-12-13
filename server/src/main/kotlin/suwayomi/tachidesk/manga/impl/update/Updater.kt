@@ -389,7 +389,7 @@ class Updater : IUpdater {
             val includedCategories = includeInUpdateStatusToCategoryMap[IncludeOrExclude.INCLUDE].orEmpty()
             val unsetCategories = includeInUpdateStatusToCategoryMap[IncludeOrExclude.UNSET].orEmpty()
             val categoriesToUpdate =
-                if (forceAll) {
+                if (!automatedUpdate || forceAll) {
                     categories
                 } else {
                     includedCategories.ifEmpty { unsetCategories }
@@ -407,37 +407,25 @@ class Updater : IUpdater {
                 categoriesToUpdate
                     .flatMap { CategoryManga.getCategoryMangaList(userId, it.id) }
                     .distinctBy { it.id }
-            val mangasToCategoriesMap = CategoryManga.getMangasCategories(userId, categoriesToUpdateMangas.map { it.id })
-            val mangasToUpdate =
-                categoriesToUpdateMangas
-                    .asSequence()
-                    .filter { it.updateStrategy == UpdateStrategy.ALWAYS_UPDATE }
-                    .filter {
-                        if (userConfig.excludeUnreadChapters.value(userId)) {
-                            (it.unreadCount ?: 0L) == 0L
-                        } else {
-                            true
-                        }
-                    }.filter {
-                        if (it.initialized && userConfig.excludeNotStarted.value(userId)) {
-                            // Marking chapters read does not necessarily set a reading timestamp.
-                            (it.lastReadAt ?: 0L) > 0L || (it.chapterCount ?: 0L) > (it.unreadCount ?: 0L)
-                        } else {
-                            true
-                        }
-                    }.filter {
-                        if (userConfig.excludeCompleted.value(userId)) {
-                            it.status != MangaStatus.COMPLETED.name
-                        } else {
-                            true
-                        }
-                    }.filter {
-                        forceAll ||
-                            !excludedCategories.any { category ->
-                                mangasToCategoriesMap[it.id]?.contains(category) == true
-                            }
-                    }.toList()
-            val skippedMangas = categoriesToUpdateMangas.subtract(mangasToUpdate.toSet()).toList()
+            // Manual refresh covers every requested category, even when scheduled updates exclude it.
+            val (mangasToUpdate, skippedMangas) =
+                if (!automatedUpdate) {
+                    categoriesToUpdateMangas.partition { it.status != MangaStatus.COMPLETED.name }
+                } else {
+                    val memberships = CategoryManga.getMangasCategories(userId, categoriesToUpdateMangas.map { it.id })
+                    val skipUnread = userConfig.excludeUnreadChapters.value(userId)
+                    val skipNotStarted = userConfig.excludeNotStarted.value(userId)
+                    val skipCompleted = userConfig.excludeCompleted.value(userId)
+                    categoriesToUpdateMangas.partition { manga ->
+                        val unread = manga.unreadCount ?: 0L
+                        val started = (manga.lastReadAt ?: 0L) > 0L || (manga.chapterCount ?: 0L) > unread
+                        manga.updateStrategy == UpdateStrategy.ALWAYS_UPDATE &&
+                            (!skipUnread || unread == 0L) &&
+                            (!skipNotStarted || !manga.initialized || started) &&
+                            (!skipCompleted || manga.status != MangaStatus.COMPLETED.name) &&
+                            (forceAll || excludedCategories.none { memberships[manga.id]?.contains(it) == true })
+                    }
+                }
 
             if (clear == true) {
                 this@Updater.updateStatusCategories = updateStatusCategories

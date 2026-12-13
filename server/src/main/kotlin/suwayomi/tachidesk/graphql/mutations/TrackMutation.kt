@@ -11,14 +11,26 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.types.TrackRecordType
+import suwayomi.tachidesk.graphql.types.TrackerRefreshStatus
 import suwayomi.tachidesk.graphql.types.TrackerType
 import suwayomi.tachidesk.manga.impl.track.Track
+import suwayomi.tachidesk.manga.impl.track.TrackerRefresh
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
 import suwayomi.tachidesk.server.JavalinSetup.future
 import java.util.concurrent.CompletableFuture
 
 class TrackMutation {
+    @RequireAuth
+    fun startTrackerRefresh(
+        @GraphQLIgnore userId: Int,
+    ): TrackerRefreshStatus = TrackerRefresh.queue.start(userId)
+
+    @RequireAuth
+    fun stopTrackerRefresh(
+        @GraphQLIgnore userId: Int,
+    ): TrackerRefreshStatus = TrackerRefresh.queue.stop(userId)
+
     data class LoginTrackerOAuthInput(
         val clientMutationId: String? = null,
         val trackerId: Int,

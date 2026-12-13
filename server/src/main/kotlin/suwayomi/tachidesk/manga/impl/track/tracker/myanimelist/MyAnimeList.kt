@@ -167,6 +167,11 @@ class MyAnimeList(
         api(userId).findListItem(track)
             ?: add(userId, track)
 
+    override suspend fun pull(
+        userId: Int,
+        track: Track,
+    ): Track? = api(userId).findListItem(track)
+
     override fun authUrl(): String = MyAnimeListApi.authUrl().toString()
 
     override suspend fun authCallback(
