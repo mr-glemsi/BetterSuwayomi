@@ -31,18 +31,18 @@ object SystemTray {
                     ignoreInitialValue = false,
                 )
 
-                CacheUtil.clear(BuildConfig.NAME)
+                CacheUtil.clear("BetterSuwayomi")
 
                 if (Platform.current.os.isMacOS) {
                     SystemTray.FORCE_TRAY_TYPE = SystemTray.TrayType.Awt
                 }
 
-                val systemTray = SystemTray.get(BuildConfig.NAME)
+                val systemTray = SystemTray.get("BetterSuwayomi")
                 val mainMenu = systemTray.menu
 
                 mainMenu.add(
                     MenuItem(
-                        "Open Suwayomi",
+                        "Open BetterSuwayomi",
                     ) {
                         openInBrowser()
                     },

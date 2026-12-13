@@ -49,6 +49,10 @@
       </File>
     </Component>
 
+    <Component Id="LauncherJar" Directory="INSTALLDIR" Guid="*">
+      <File Id="BetterSuwayomiLauncherJar" Source="$(var.SourceDir)\BetterSuwayomi-Launcher.jar" KeyPath="yes" />
+    </Component>
+
     <Component Id="AppIconFile" Directory="INSTALLDIR" Guid="*">
       <File Id="BetterOrangeIcon" Source="$(var.SourceDir)\BetterOrange.ico" KeyPath="yes" />
     </Component>
@@ -78,6 +82,7 @@
 
     <Feature Id="BetterSuwayomi" Title="BetterSuwayomi" Level="1">
       <ComponentRef Id="LauncherExe" />
+      <ComponentRef Id="LauncherJar" />
       <ComponentRef Id="AppIconFile" />
       <ComponentRef Id="ProgramMenuCleanup" />
       <ComponentGroupRef Id="BinFiles" />

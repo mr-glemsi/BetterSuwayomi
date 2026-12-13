@@ -112,7 +112,7 @@ class ServerConfig(
         protoNumber = 2,
         group = SettingGroup.NETWORK,
         privacySafe = true,
-        defaultValue = 4567,
+        defaultValue = 24567,
         min = 1,
         max = 65535,
         excludeFromBackup = true,
@@ -168,7 +168,7 @@ class ServerConfig(
         protoNumber = 9,
         group = SettingGroup.WEB_UI,
         privacySafe = true,
-        defaultValue = WebUIFlavor.WEBUI,
+        defaultValue = WebUIFlavor.CUSTOM,
         enumClass = WebUIFlavor::class,
         typeInfo = SettingsRegistry.PartialTypeInfo(imports = listOf("suwayomi.tachidesk.graphql.types.WebUIFlavor")),
     )

@@ -1,0 +1,359 @@
+package suwayomi.tachidesk.launcher
+
+/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import ca.gosyer.appdirs.AppDirs
+import io.github.config4k.registerCustomType
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import suwayomi.tachidesk.launcher.config.ConfigManager
+import suwayomi.tachidesk.launcher.config.DownloadConversionType
+import suwayomi.tachidesk.launcher.config.DurationType
+import suwayomi.tachidesk.launcher.config.MutableStateFlowType
+import suwayomi.tachidesk.launcher.config.ServerConfig
+import suwayomi.tachidesk.launcher.settings.LauncherPreference
+import suwayomi.tachidesk.launcher.settings.LauncherSettings
+import suwayomi.tachidesk.launcher.settings.LauncherSettings.DatabaseType
+import suwayomi.tachidesk.launcher.util.checkIfPortInUse
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import javax.swing.JOptionPane
+import kotlin.io.path.Path
+import kotlin.io.path.absolutePathString
+import kotlin.io.path.div
+import kotlin.io.path.exists
+import kotlin.io.path.notExists
+import kotlin.io.path.readText
+import kotlin.system.exitProcess
+
+class LauncherViewModel {
+    private val scope = MainScope()
+
+    init {
+        require(tachideskServer.exists()) {
+            "Could not find BetterSuwayomi-Server.jar at '${tachideskServer.absolutePathString()}'"
+        }
+        registerCustomType(MutableStateFlowType())
+        registerCustomType(DurationType())
+        registerCustomType(DownloadConversionType())
+    }
+
+    private val settings = LauncherSettings()
+    val language = settings.language().asStateFlow(scope)
+    val rootDir = settings.rootDir().asStateFlow(scope)
+    private val config =
+        rootDir
+            .drop(1)
+            .map(::getServerConfig)
+            .stateIn(scope, SharingStarted.Eagerly, getServerConfig(settings.rootDir().get()))
+
+    // Server ip and port bindings
+    val ip = config.asStateFlow { it.ip }
+    val port = config.asStateFlow { it.port }
+
+    // Socks5 proxy
+    val socksProxyEnabled = config.asStateFlow { it.socksProxyEnabled }
+    val socksProxyVersion = config.asStateFlow { it.socksProxyVersion }
+    val socksProxyHost = config.asStateFlow { it.socksProxyHost }
+    val socksProxyPort = config.asStateFlow { it.socksProxyPort }
+    val socksProxyUsername = config.asStateFlow { it.socksProxyUsername }
+    val socksProxyPassword = config.asStateFlow { it.socksProxyPassword }
+
+    // WebUI
+    val webUIEnabled = config.asStateFlow { it.webUIEnabled }
+    val webUIFlavor = config.asStateFlow { it.webUIFlavor }
+    val initialOpenInBrowserEnabled = config.asStateFlow { it.initialOpenInBrowserEnabled }
+    val webUIInterface = config.asStateFlow { it.webUIInterface }
+    val electronPath = config.asStateFlow { it.electronPath }
+    val webUIChannel = config.asStateFlow { it.webUIChannel }
+    val webUIUpdateCheckInterval = config.asStateFlow { it.webUIUpdateCheckInterval }
+    val webUISubpath = config.asStateFlow { it.webUISubpath }
+
+    // Downloader
+    val downloadAsCbz = config.asStateFlow { it.downloadAsCbz }
+    val downloadsPath = config.asStateFlow { it.downloadsPath }
+    val downloadConversions = config.asStateFlow { it.downloadConversions }
+
+    // Extension/Source
+    val extensionStores = config.asStateFlow { it.extensionStores }
+    val maxSourcesInParallel = config.asStateFlow { it.maxSourcesInParallel }
+
+    // Updater
+    val globalUpdateInterval = config.asStateFlow { it.globalUpdateInterval }
+
+    // Authentication
+    val authMode = config.asStateFlow { it.authMode }
+    val authUsername = config.asStateFlow { it.authUsername }
+    val authPassword = config.asStateFlow { it.authPassword }
+    val jwtAudience = config.asStateFlow { it.jwtAudience }
+    val jwtTokenExpiry = config.asStateFlow { it.jwtTokenExpiry }
+    val jwtRefreshExpiry = config.asStateFlow { it.jwtRefreshExpiry }
+
+    // Misc
+    val debug = config.asStateFlow { it.debugLogsEnabled }
+    val systemTray = config.asStateFlow { it.systemTrayEnabled }
+    val maxLogFiles = config.asStateFlow { it.maxLogFiles }
+    val maxLogFileSize = config.asStateFlow { it.maxLogFileSize }
+    val maxLogFolderSize = config.asStateFlow { it.maxLogFolderSize }
+
+    // Backup
+    val backupPath = config.asStateFlow { it.backupPath }
+    val backupTime = config.asStateFlow { it.backupTime }
+    val backupInterval = config.asStateFlow { it.backupInterval }
+    val backupTTL = config.asStateFlow { it.backupTTL }
+    val autoBackupIncludeManga = config.asStateFlow { it.autoBackupIncludeManga }
+    val autoBackupIncludeCategories = config.asStateFlow { it.autoBackupIncludeCategories }
+    val autoBackupIncludeChapters = config.asStateFlow { it.autoBackupIncludeChapters }
+    val autoBackupIncludeTracking = config.asStateFlow { it.autoBackupIncludeTracking }
+    val autoBackupIncludeHistory = config.asStateFlow { it.autoBackupIncludeHistory }
+    val autoBackupIncludeClientData = config.asStateFlow { it.autoBackupIncludeClientData }
+    val autoBackupIncludeServerSettings = config.asStateFlow { it.autoBackupIncludeServerSettings }
+
+    // Local Source
+    val localSourcePath = config.asStateFlow { it.localSourcePath }
+
+    // Cloudflare bypass
+    val flareSolverrEnabled = config.asStateFlow { it.flareSolverrEnabled }
+    val flareSolverrUrl = config.asStateFlow { it.flareSolverrUrl }
+    val flareSolverrTimeout = config.asStateFlow { it.flareSolverrTimeout }
+    val flareSolverrSessionName = config.asStateFlow { it.flareSolverrSessionName }
+    val flareSolverrSessionTtl = config.asStateFlow { it.flareSolverrSessionTtl }
+    val flareSolverrAsResponseFallback = config.asStateFlow { it.flareSolverrAsResponseFallback }
+
+    // Database
+    val databaseType: MutableStateFlow<DatabaseType> = config.asStateFlow { it.databaseType }
+    val databaseUrl: MutableStateFlow<String> = config.asStateFlow { it.databaseUrl }
+    val databaseUsername: MutableStateFlow<String> = config.asStateFlow { it.databaseUsername }
+    val databasePassword: MutableStateFlow<String> = config.asStateFlow { it.databasePassword }
+    val useHikariConnectionPool: MutableStateFlow<Boolean> = config.asStateFlow { it.useHikariConnectionPool }
+    val hikariMaxPoolSize: MutableStateFlow<Int> = config.asStateFlow { it.hikariMaxPoolSize }
+    val databaseSchema: MutableStateFlow<String> = config.asStateFlow { it.databaseSchema }
+
+    // WebView
+    val kcefEnabled: MutableStateFlow<Boolean> = config.asStateFlow { it.kcefEnabled }
+
+    val theme = settings.theme().asStateFlow(scope)
+
+    fun launch(forceElectron: Boolean = false) {
+        scope.launch(Dispatchers.Main.immediate) launchMain@{
+            if (checkIfPortInUse(ip.value, port.value)) {
+                val option =
+                    JOptionPane.showOptionDialog(
+                        null,
+                        I18n.tr("dialog.serverRunning.message"),
+                        I18n.tr("dialog.serverRunning.title"),
+                        JOptionPane.YES_NO_CANCEL_OPTION,
+                        JOptionPane.ERROR_MESSAGE,
+                        null,
+                        arrayOf(
+                            I18n.tr("dialog.cancel"),
+                            I18n.tr("dialog.continue"),
+                        ),
+                        1,
+                    )
+                when (option) {
+                    0 -> {
+                        return@launchMain
+                    }
+
+                    1 -> Unit
+                }
+            }
+
+            val os = System.getProperty("os.name").lowercase()
+            val javaPath =
+                if (os.startsWith("mac os x")) {
+                    homeDir / "jre/bin/java"
+                } else if (os.startsWith("windows")) {
+                    if (debug.value) {
+                        homeDir / "jre/bin/java.exe"
+                    } else {
+                        homeDir / "jre/bin/javaw.exe"
+                    }
+                } else {
+                    // Probably linux.
+                    val javaPath = homeDir / "jre/bin/java"
+                    if (javaPath.exists()) {
+                        javaPath
+                    } else {
+                        Path("/usr/bin/java")
+                    }
+                }
+            val java =
+                if (!javaPath.exists()) {
+                    logger.info { "Java executable was not found! Defaulting to 'java'" }
+                    "java"
+                } else {
+                    javaPath.absolutePathString()
+                }
+
+            logger.info { "Java path: $java" }
+
+            val jarFile = tachideskServer.absolutePathString()
+            val properties = settings.getProperties().toMutableList()
+            if (
+                (forceElectron || webUIInterface.value == LauncherSettings.WebUIInterface.Electron) &&
+                (electronPath.value.isBlank() || Path(electronPath.value).notExists())
+            ) {
+                val electronPath =
+                    if (os.startsWith("mac os x")) {
+                        homeDir / "electron/Electron.app/Contents/MacOS/Electron"
+                    } else if (os.startsWith("windows")) {
+                        homeDir / "electron/electron.exe"
+                    } else {
+                        // Probably linux.
+                        val electronPath = homeDir / "electron/electron"
+                        if (electronPath.exists()) {
+                            electronPath
+                        } else {
+                            Path("/usr/bin/electron")
+                        }
+                    }
+                logger.info { "Electron path: ${electronPath.absolutePathString()}" }
+                if (electronPath.exists()) {
+                    this@LauncherViewModel.electronPath.value = electronPath.absolutePathString()
+                } else {
+                    logger.info { "Electron executable was not found! Disabling Electron" }
+                    this@LauncherViewModel.webUIInterface.value =
+                        LauncherSettings.WebUIInterface.Browser
+                }
+            }
+
+            if (forceElectron) {
+                properties.add(LauncherPreference.ARG_PREFIX + "webUIInterface=electron")
+            }
+
+            val resolvedRootDir = getRootDir(rootDir.value)
+            syncBundledWebUI(resolvedRootDir)
+
+            logger.debug { "Properties:\n" + properties.joinToString(separator = "\n") }
+            delay(100)
+            ProcessBuilder(java, *properties.toTypedArray(), "--add-exports=java.desktop/sun.awt=ALL-UNNAMED", "-jar", jarFile).start()
+            exitProcess(0)
+        }
+    }
+
+    fun hasElectron(): Boolean {
+        val configured = electronPath.value
+        if (configured.isNotBlank() && Path(configured).exists()) {
+            return true
+        }
+        val os = System.getProperty("os.name").lowercase()
+        val candidate =
+            when {
+                os.startsWith("mac os x") -> homeDir / "electron/Electron.app/Contents/MacOS/Electron"
+                os.startsWith("windows") -> homeDir / "electron/electron.exe"
+                else -> (homeDir / "electron/electron").takeIf { it.exists() } ?: Path("/usr/bin/electron")
+            }
+        return candidate.exists()
+    }
+
+    private fun getServerConfig(rootDir: String?): ServerConfig {
+        val resolvedRootDir = getRootDir(rootDir)
+
+        val configManager = ConfigManager(tachideskServer, resolvedRootDir)
+
+        return ServerConfig(scope, configManager)
+    }
+
+    private fun <T> StateFlow<ServerConfig>.asStateFlow(flow: (ServerConfig) -> MutableStateFlow<T>): MutableStateFlow<T> {
+        val stateFlow = MutableStateFlow(flow(value).value)
+        scope.launch {
+            val latestFlow = map { flow(it) }.stateIn(this, SharingStarted.Eagerly, flow(value))
+            stateFlow.collect {
+                latestFlow.value.value = it
+            }
+        }
+        return stateFlow
+    }
+
+    companion object {
+        private val homeDir: Path by lazy {
+            Paths
+                .get(
+                    this::class.java.protectionDomain.codeSource.location
+                        .toURI(),
+                ).parent
+        }
+        private val tachideskServer by lazy {
+            val primary = homeDir / "bin" / "BetterSuwayomi-Server.jar"
+            if (primary.exists()) primary else homeDir / "bin" / "Suwayomi-Server.jar"
+        }
+
+        private fun getRootDir(rootDir: String?): String =
+            rootDir ?: AppDirs { appName = "BetterSuwayomi" }.getUserDataDir()
+
+        internal fun syncBundledWebUI(
+            resolvedRootDir: String,
+            sourceDir: Path = homeDir / "webUI",
+        ) {
+            if (sourceDir.notExists() || (sourceDir / "index.html").notExists()) {
+                return
+            }
+            val rootPath = Path(resolvedRootDir)
+            Files.createDirectories(rootPath)
+            val target = rootPath / "webUI"
+            if (sourceDir.toAbsolutePath().normalize() == target.toAbsolutePath().normalize()) {
+                return
+            }
+            val bundledRev = (sourceDir / "revision").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+            val targetRev = (target / "revision").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+
+            val needsSync =
+                target.notExists() ||
+                    (target / "index.html").notExists() ||
+                    (bundledRev.isNotEmpty() && bundledRev != targetRev)
+            if (!needsSync) {
+                return
+            }
+
+            val staging = rootPath / "webUI.new"
+            val backup = rootPath / "webUI.old"
+            staging.toFile().deleteRecursively()
+            sourceDir.toFile().copyRecursively(staging.toFile(), overwrite = true)
+
+            if (backup.exists()) {
+                backup.toFile().deleteRecursively()
+            }
+            if (target.exists()) {
+                Files.move(target, backup, StandardCopyOption.REPLACE_EXISTING)
+            }
+            Files.move(staging, target, StandardCopyOption.REPLACE_EXISTING)
+            if (backup.exists()) {
+                runCatching { backup.toFile().deleteRecursively() }
+            }
+        }
+
+        fun reset() {
+            val settings = LauncherSettings()
+
+            try {
+                ConfigManager.resetConfig(tachideskServer, getRootDir(settings.rootDir().get()))
+            } catch (_: Exception) {
+                val rootDir = settings.rootDir().get()
+                if (rootDir != null) {
+                    settings.rootDir().set(null)
+                }
+            }
+        }
+
+        private val logger = KotlinLogging.logger {}
+    }
+}
