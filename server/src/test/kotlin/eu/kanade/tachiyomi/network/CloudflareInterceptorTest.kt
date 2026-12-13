@@ -1,0 +1,139 @@
+package eu.kanade.tachiyomi.network
+
+/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import android.app.Application
+import android.content.Context
+import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import okhttp3.Interceptor
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.TestInstance
+import suwayomi.tachidesk.server.serverConfig
+import suwayomi.tachidesk.test.ApplicationTest
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import java.lang.reflect.Proxy
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class CloudflareInterceptorTest : ApplicationTest() {
+    private var originalFlareSolverrEnabled = false
+
+    @BeforeAll
+    fun saveConfig() {
+        originalFlareSolverrEnabled = serverConfig.flareSolverrEnabled.value
+    }
+
+    @AfterAll
+    fun restoreConfig() {
+        serverConfig.flareSolverrEnabled.value = originalFlareSolverrEnabled
+    }
+
+    private fun fakeChain(
+        request: Request,
+        response: Response,
+    ): Interceptor.Chain =
+        Proxy.newProxyInstance(
+            Interceptor.Chain::class.java.classLoader,
+            arrayOf(Interceptor.Chain::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "request" -> request
+                "proceed" -> response
+                else -> throw UnsupportedOperationException("Unexpected call: ${method.name}")
+            }
+        } as Interceptor.Chain
+
+    @Test
+    fun `passes through non-Cloudflare 200 response untouched`() {
+        val interceptor = CloudflareInterceptor {}
+        val request = Request.Builder().url("https://example.org/manga").build()
+        val expected =
+            Response
+                .Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body("ok".toResponseBody())
+                .build()
+
+        val actual = interceptor.intercept(fakeChain(request, expected))
+        assertSame(expected, actual)
+    }
+
+    @Test
+    fun `throws CloudflareChallengeException with WebView URL when FlareSolverr is disabled`() {
+        serverConfig.flareSolverrEnabled.value = false
+        val interceptor = CloudflareInterceptor {}
+        val url = "https://example.org/manga?page=1"
+        val request = Request.Builder().url(url).build()
+        val cfResponse =
+            Response
+                .Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(403)
+                .message("Forbidden")
+                .header("Server", "cloudflare")
+                .body("cf challenge".toResponseBody())
+                .build()
+
+        val ex =
+            assertFailsWith<CloudflareChallengeException> {
+                interceptor.intercept(fakeChain(request, cfResponse))
+            }
+        assertEquals(url, ex.url)
+        assertTrue(ex.message.orEmpty().contains("Open in WebView: $url"))
+    }
+
+    @Test
+    fun `isCloudflareChallenge detects Cloudflare challenge headers and codes`() {
+        assertTrue(CloudflareInterceptor.isCloudflareChallenge(403, "cloudflare", null))
+        assertTrue(CloudflareInterceptor.isCloudflareChallenge(503, "cloudflare-nginx", null))
+        assertTrue(CloudflareInterceptor.isCloudflareChallenge(403, "Cloudflare", null))
+        assertTrue(CloudflareInterceptor.isCloudflareChallenge(403, "nginx", "challenge"))
+        assertFalse(CloudflareInterceptor.isCloudflareChallenge(200, "cloudflare", null))
+        assertFalse(CloudflareInterceptor.isCloudflareChallenge(403, "nginx", null))
+    }
+
+    @Test
+    fun `NetworkHelper persists updated user agent across instances`() {
+        val context = Injekt.get<Application>()
+        val prefs = context.getSharedPreferences("network_prefs", Context.MODE_PRIVATE)
+        val previous = prefs.getString("user_agent", null)
+        val customUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/147.0.0.0"
+
+        try {
+            val writer = NetworkHelper(context)
+            writer.setUserAgent(customUa)
+
+            val reloaded = NetworkHelper(context)
+            assertEquals(customUa, reloaded.defaultUserAgentProvider())
+        } finally {
+            prefs.edit().apply {
+                if (previous != null) {
+                    putString("user_agent", previous)
+                } else {
+                    remove("user_agent")
+                }
+            }.commit()
+        }
+    }
+}

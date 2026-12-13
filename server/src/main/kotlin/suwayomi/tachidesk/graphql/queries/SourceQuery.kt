@@ -10,7 +10,14 @@ package suwayomi.tachidesk.graphql.queries
 import com.expediagroup.graphql.generator.annotations.GraphQLDeprecated
 import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import com.expediagroup.graphql.server.extensions.getValueFromDataLoader
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import eu.kanade.tachiyomi.source.online.HttpSource
 import graphql.schema.DataFetchingEnvironment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -45,13 +52,134 @@ import suwayomi.tachidesk.graphql.server.primitives.greaterNotUnique
 import suwayomi.tachidesk.graphql.server.primitives.lessNotUnique
 import suwayomi.tachidesk.graphql.types.SourceNodeList
 import suwayomi.tachidesk.graphql.types.SourceType
+import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import suwayomi.tachidesk.manga.model.dataclass.ContentWarning
 import suwayomi.tachidesk.manga.model.table.SourceTable
 import suwayomi.tachidesk.server.JavalinSetup.future
 import suwayomi.tachidesk.server.user.UserPermission
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+
+enum class SourceCloudflareStatus {
+    OK,
+    CLOUDFLARE_REQUIRED,
+    ERROR,
+    UNSUPPORTED,
+}
+
+data class SourceCloudflareCheckType(
+    val sourceId: Long,
+    val url: String?,
+    val status: SourceCloudflareStatus,
+    val httpCode: Int? = null,
+    val hasClearanceCookie: Boolean = false,
+    val message: String? = null,
+)
 
 class SourceQuery {
+    @RequireAuth
+    fun checkSourceCloudflareStatus(sourceId: Long): CompletableFuture<SourceCloudflareCheckType> =
+        future {
+            withContext(Dispatchers.IO) {
+                val source =
+                    GetSource.getSourceOrNull(sourceId) as? HttpSource
+                        ?: return@withContext SourceCloudflareCheckType(
+                            sourceId = sourceId,
+                            url = null,
+                            status = SourceCloudflareStatus.UNSUPPORTED,
+                            message = "Not an HTTP source",
+                        )
+
+                val targetUrl =
+                    runCatching { source.getHomeUrl() }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: runCatching { source.baseUrl }.getOrNull()
+                val httpUrl =
+                    targetUrl?.toHttpUrlOrNull()
+                        ?: return@withContext SourceCloudflareCheckType(
+                            sourceId = sourceId,
+                            url = targetUrl,
+                            status = SourceCloudflareStatus.UNSUPPORTED,
+                            message = "Invalid source URL",
+                        )
+
+                val network = Injekt.get<NetworkHelper>()
+                val hasClearanceBefore =
+                    network.cookieStore.get(httpUrl).any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+
+                val probeClient =
+                    source.client
+                        .newBuilder()
+                        .apply {
+                            interceptors().removeAll { it is CloudflareInterceptor }
+                        }.connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(10, TimeUnit.SECONDS)
+                        .callTimeout(15, TimeUnit.SECONDS)
+                        .build()
+
+                val request =
+                    Request
+                        .Builder()
+                        .url(httpUrl)
+                        .headers(source.headers)
+                        .get()
+                        .build()
+
+                try {
+                    probeClient.newCall(request).execute().use { response ->
+                        val hasClearanceAfter =
+                            (network.cookieStore.get(response.request.url) + network.cookieStore.get(httpUrl))
+                                .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                        when {
+                            CloudflareInterceptor.isCloudflareChallenge(
+                                response.code,
+                                response.header("Server"),
+                                response.header("cf-mitigated"),
+                            ) -> {
+                                SourceCloudflareCheckType(
+                                    sourceId = sourceId,
+                                    url = targetUrl,
+                                    status = SourceCloudflareStatus.CLOUDFLARE_REQUIRED,
+                                    httpCode = response.code,
+                                    hasClearanceCookie = hasClearanceAfter,
+                                    message = "Cloudflare verification required (HTTP ${response.code})",
+                                )
+                            }
+
+                            response.isSuccessful -> {
+                                SourceCloudflareCheckType(
+                                    sourceId = sourceId,
+                                    url = targetUrl,
+                                    status = SourceCloudflareStatus.OK,
+                                    httpCode = response.code,
+                                    hasClearanceCookie = hasClearanceAfter,
+                                )
+                            }
+
+                            else -> {
+                                SourceCloudflareCheckType(
+                                    sourceId = sourceId,
+                                    url = targetUrl,
+                                    status = SourceCloudflareStatus.ERROR,
+                                    httpCode = response.code,
+                                    hasClearanceCookie = hasClearanceAfter,
+                                    message = "HTTP ${response.code} ${response.message}".trim(),
+                                )
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    SourceCloudflareCheckType(
+                        sourceId = sourceId,
+                        url = targetUrl,
+                        status = SourceCloudflareStatus.ERROR,
+                        hasClearanceCookie = hasClearanceBefore,
+                        message = e.message ?: e::class.simpleName,
+                    )
+                }
+            }
+        }
     @RequireAuth
     fun source(
         dataFetchingEnvironment: DataFetchingEnvironment,

@@ -1,6 +1,7 @@
 package suwayomi.tachidesk.global.impl
 
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +15,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Cookie
 import okhttp3.HttpUrl
 import org.cef.CefClient
@@ -48,6 +52,8 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Date
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
@@ -137,18 +143,31 @@ class KcefWebView {
 
     private inner class LifeSpanHandler : CefLifeSpanHandlerAdapter() {
         override fun onAfterCreated(browser: CefBrowser) {
-            val ua = System.getProperty("http.agent")
-            logger.debug { "Setting user agent $ua" }
-            val args = """
-            {
-                "userAgent": ${Json.encodeToString(ua)}
-            }
-            """
-            browser.devToolsClient.executeDevToolsMethod("Emulation.setUserAgentOverride", args).whenComplete { res, ex ->
-                if (ex != null) {
-                    logger.error(ex) { "Failed to set user agent" }
+            browser.devToolsClient.executeDevToolsMethod("Browser.getVersion", "{}").whenComplete { res, ex ->
+                if (ex != null || res.isNullOrBlank()) {
+                    logger.warn(ex) { "Failed to query browser version for User-Agent sync" }
                 } else {
-                    logger.debug { "Successfully set user agent: $res" }
+                    try {
+                        val rawUa =
+                            Json
+                                .parseToJsonElement(res)
+                                .jsonObject["userAgent"]
+                                ?.jsonPrimitive
+                                ?.content
+                        if (!rawUa.isNullOrBlank()) {
+                            val realUa = rawUa.replace("HeadlessChrome/", "Chrome/")
+                            logger.info { "Syncing Chromium User-Agent: $realUa" }
+                            if (rawUa != realUa) {
+                                browser.devToolsClient.executeDevToolsMethod(
+                                    "Emulation.setUserAgentOverride",
+                                    """{"userAgent":${JsonPrimitive(realUa)}}""",
+                                )
+                            }
+                            networkHelper.setUserAgent(realUa)
+                        }
+                    } catch (e: Exception) {
+                        logger.warn(e) { "Failed to parse Browser.getVersion response" }
+                    }
                 }
                 initialized = true
                 initialUrl?.let {
@@ -365,7 +384,7 @@ class KcefWebView {
 
     fun destroy() {
         frameScope.coroutineContext.cancelChildren()
-        flush()
+        flush(wait = true)
         browser.dispose()
         kcefClient.dispose()
     }
@@ -387,17 +406,15 @@ class KcefWebView {
         browser.wasResized(width, height)
     }
 
-    private fun flush() {
+    private fun flush(wait: Boolean = false) {
         logger.trace { "Start cookie flush" }
-        CefCookieManager.getGlobalManager().visitAllCookies { it, _, _, _ ->
-            try {
-                networkHelper.cookieStore.addAll(
-                    HttpUrl
-                        .Builder()
-                        .scheme("http")
-                        .host(it.domain.removePrefix("."))
-                        .build(),
-                    listOf(
+        val latch = if (wait) CountDownLatch(1) else null
+        val cookieManager = CefCookieManager.getGlobalManager()
+        val collected = mutableListOf<Cookie>()
+        val visited =
+            cookieManager.visitAllCookies { it, count, total, _ ->
+                try {
+                    collected.add(
                         Cookie
                             .Builder()
                             .name(it.name)
@@ -420,12 +437,30 @@ class KcefWebView {
                                     hostOnlyDomain(it.domain.removePrefix("."))
                                 }
                             }.build(),
-                    ),
-                )
-            } catch (e: Exception) {
-                logger.warn(e) { "Writing cookie ${it.name} failed" }
+                    )
+                } catch (e: Exception) {
+                    logger.warn(e) { "Parsing cookie ${it.name} failed" }
+                } finally {
+                    if (count >= total - 1) {
+                        try {
+                            val hasClearance = collected.any { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
+                            networkHelper.cookieStore.addAllBatch(collected, synchronous = wait || hasClearance)
+                        } catch (e: Exception) {
+                            logger.warn(e) { "Persisting flushed cookies failed" }
+                        } finally {
+                            latch?.countDown()
+                        }
+                    }
+                }
+                return@visitAllCookies true
             }
-            return@visitAllCookies true
+        cookieManager.flushStore(null)
+        if (wait && visited) {
+            try {
+                latch?.await(2500, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 
@@ -677,16 +712,20 @@ class KcefWebView {
             val id =
                 when (type) {
                     "mousedown" -> MouseEvent.MOUSE_PRESSED
-                    "mouseup" -> MouseEvent.MOUSE_PRESSED
+                    "mouseup" -> MouseEvent.MOUSE_RELEASED
                     "click" -> MouseEvent.MOUSE_CLICKED
                     else -> 0
                 }
             val mouseModifier =
-                when (msg.button ?: 0) {
-                    0 -> MouseEvent.BUTTON1_DOWN_MASK
-                    1 -> MouseEvent.BUTTON2_DOWN_MASK
-                    2 -> MouseEvent.BUTTON3_DOWN_MASK
-                    else -> 0
+                if (type == "mousedown") {
+                    when (msg.button ?: 0) {
+                        0 -> MouseEvent.BUTTON1_DOWN_MASK
+                        1 -> MouseEvent.BUTTON2_DOWN_MASK
+                        2 -> MouseEvent.BUTTON3_DOWN_MASK
+                        else -> 0
+                    }
+                } else {
+                    0
                 }
             val button =
                 when (msg.button ?: 0) {

@@ -36,6 +36,12 @@ import java.util.concurrent.TimeoutException
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
 
+class CloudflareChallengeException(
+    val url: String,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
 class CloudflareInterceptor(
     private val setUserAgent: (String) -> Unit,
 ) : Interceptor {
@@ -49,12 +55,22 @@ class CloudflareInterceptor(
         val originalResponse = chain.proceed(originalRequest)
 
         // Check if Cloudflare anti-bot is on
-        if (!(originalResponse.code in ERROR_CODES && originalResponse.header("Server") in SERVER_CHECK)) {
+        if (!isCloudflareChallenge(
+                originalResponse.code,
+                originalResponse.header("Server"),
+                originalResponse.header("cf-mitigated"),
+            )
+        ) {
             return originalResponse
         }
 
         if (!serverConfig.flareSolverrEnabled.value) {
-            throw IOException("Cloudflare bypass currently disabled")
+            originalResponse.close()
+            val url = originalRequest.url.toString()
+            throw CloudflareChallengeException(
+                url = url,
+                message = "Cloudflare verification required. Open in WebView: $url",
+            )
         }
 
         logger.debug { "Cloudflare anti-bot is on, CloudflareInterceptor is kicking in..." }
@@ -66,7 +82,12 @@ class CloudflareInterceptor(
             resolveCloudflare(chain, originalRequest, originalResponse, flareResponseFallback)
         } catch (e: Exception) {
             // Because OkHttp's enqueue only handles IOExceptions, wrap the exception so that we don't crash the entire app
-            throw IOException(e)
+            val url = originalRequest.url.toString()
+            throw CloudflareChallengeException(
+                url = url,
+                message = "Cloudflare verification failed (${e.message ?: e::class.simpleName}). Open in WebView: $url",
+                cause = e,
+            )
         }
     }
 
@@ -201,6 +222,17 @@ class CloudflareInterceptor(
         private val SERVER_CHECK = arrayOf("cloudflare-nginx", "cloudflare")
         val COOKIE_NAMES = listOf("cf_clearance")
         private val CHROME_IMAGE_TEMPLATE_REGEX = Regex("""<title>(.*?) \(\d+×\d+\)</title>""")
+
+        fun isCloudflareChallenge(
+            code: Int,
+            serverHeader: String?,
+            cfMitigatedHeader: String? = null,
+        ): Boolean =
+            code in ERROR_CODES &&
+                (
+                    serverHeader?.lowercase() in SERVER_CHECK ||
+                        cfMitigatedHeader.equals("challenge", ignoreCase = true)
+                )
     }
 }
 

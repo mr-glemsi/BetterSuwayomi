@@ -32,7 +32,10 @@ class PersistentCookieStore(
                 val cookies = prefs.getStringSet(domain, emptySet())
                 if (!cookies.isNullOrEmpty()) {
                     try {
-                        val url = "http://$domain".toHttpUrlOrNull() ?: return@forEach
+                        val url =
+                            "https://$domain".toHttpUrlOrNull()
+                                ?: "http://$domain".toHttpUrlOrNull()
+                                ?: return@forEach
                         val nonExpiredCookies =
                             cookies
                                 .mapNotNull { Cookie.parse(url, it) }
@@ -56,10 +59,21 @@ class PersistentCookieStore(
     fun addAll(
         url: HttpUrl,
         cookies: List<Cookie>,
+        synchronous: Boolean = false,
     ) {
+        addAllBatch(cookies, synchronous)
+    }
+
+    fun addAllBatch(
+        cookies: List<Cookie>,
+        synchronous: Boolean = false,
+    ) {
+        if (cookies.isEmpty()) {
+            return
+        }
         lock.withLock {
             val domainsToSave = mutableSetOf<String>()
-            // Append or replace the cookies for this domain.
+            // Append or replace the cookies for each domain in one disk flush.
             for (cookie in cookies) {
                 val cookiesForDomain = cookieMap[cookie.domain].orEmpty().toMutableList()
                 // Find a cookie with the same name. Replace it if found, otherwise add a new one.
@@ -73,7 +87,7 @@ class PersistentCookieStore(
                 domainsToSave.add(cookie.domain)
             }
 
-            saveToDisk(domainsToSave.toSet())
+            saveToDisk(domainsToSave.toSet(), synchronous)
         }
     }
 
@@ -102,10 +116,15 @@ class PersistentCookieStore(
 
     fun get(url: HttpUrl): List<Cookie> =
         lock.withLock {
+            val host = url.host.lowercase()
             cookieMap.entries
-                .filter {
-                    url.host.endsWith(it.key)
+                .filter { entry ->
+                    val key = entry.key.lowercase()
+                    host == key ||
+                        host.endsWith(".$key") ||
+                        (key.startsWith("www.") && host == key.removePrefix("www."))
                 }.flatMap { it.value }
+                .filter { !it.hasExpired() }
         }
 
     override fun add(
@@ -171,27 +190,36 @@ class PersistentCookieStore(
             }
         }
 
-    private fun saveToDisk(domains: Set<String>) {
+    private fun saveToDisk(
+        domains: Set<String>,
+        synchronous: Boolean = false,
+    ) {
         // Get cookies to be stored in disk
-        prefs
-            .edit()
-            .apply {
-                domains.forEach { domain ->
-                    val newValues =
-                        cookieMap[domain]
-                            .orEmpty()
-                            .asSequence()
-                            .filter { it.persistent && !it.hasExpired() }
-                            .map(Cookie::toString)
-                            .toSet()
-                    if (newValues.isNotEmpty()) {
-                        remove(domain)
-                        putStringSet(domain, newValues)
-                    } else {
-                        remove(domain)
+        val editor =
+            prefs
+                .edit()
+                .apply {
+                    domains.forEach { domain ->
+                        val newValues =
+                            cookieMap[domain]
+                                .orEmpty()
+                                .asSequence()
+                                .filter { it.persistent && !it.hasExpired() }
+                                .map(Cookie::toString)
+                                .toSet()
+                        if (newValues.isNotEmpty()) {
+                            remove(domain)
+                            putStringSet(domain, newValues)
+                        } else {
+                            remove(domain)
+                        }
                     }
                 }
-            }.apply()
+        if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
     }
 
     private fun Cookie.hasExpired() = System.currentTimeMillis() >= expiresAt

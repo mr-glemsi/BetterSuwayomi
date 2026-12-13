@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit
 class NetworkHelper(
     context: Context,
 ) {
+    private val prefs = context.getSharedPreferences("network_prefs", Context.MODE_PRIVATE)
     //    private val preferences: PreferencesHelper by injectLazy()
 
 //    private val cacheDir = File(context.cacheDir, "network_cache")
@@ -50,12 +51,18 @@ class NetworkHelper(
 
     private val userAgent =
         MutableStateFlow(
-            "Mozilla/5.0 (Linux; Android 10; K) " +
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
+            prefs.getString(PREF_USER_AGENT, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT,
         )
     val userAgentFlow = userAgent.asStateFlow()
 
     fun defaultUserAgentProvider(): String = userAgent.value
+
+    fun setUserAgent(newUserAgent: String) {
+        if (newUserAgent.isNotBlank() && userAgent.value != newUserAgent) {
+            prefs.edit().putString(PREF_USER_AGENT, newUserAgent).commit()
+            userAgent.value = newUserAgent
+        }
+    }
 
     init {
         @OptIn(DelicateCoroutinesApi::class)
@@ -100,7 +107,7 @@ class NetworkHelper(
             // }
 
             builder.addInterceptor(
-                CloudflareInterceptor(setUserAgent = { userAgent.value = it }),
+                CloudflareInterceptor(setUserAgent = ::setUserAgent),
             )
 
             // when (preferences.dohProvider().get()) {
@@ -127,4 +134,11 @@ class NetworkHelper(
     @Deprecated("The regular client handles Cloudflare by default")
     @Suppress("UNUSED")
     val cloudflareClient by lazy { client }
+
+    companion object {
+        private const val PREF_USER_AGENT = "user_agent"
+        private const val DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 10; K) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
+    }
 }
