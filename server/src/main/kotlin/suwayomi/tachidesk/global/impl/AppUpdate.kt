@@ -23,46 +23,43 @@ data class UpdateDataClass(
 )
 
 object AppUpdate {
-    private const val LATEST_STABLE_CHANNEL_URL = "https://api.github.com/repos/Suwayomi/Suwayomi-Server/releases/latest"
-    private const val LATEST_PREVIEW_CHANNEL_URL = "https://api.github.com/repos/Suwayomi/Suwayomi-Server-preview/releases/latest"
+    private const val LATEST_RELEASE_URL = "https://api.github.com/repos/mr-glemsi/Suwayomi-Server/releases/latest"
+    private const val FALLBACK_RELEASE_URL = "https://github.com/mr-glemsi/Suwayomi-Server/releases/latest"
 
     private val json: Json by injectLazy()
     private val network: NetworkHelper by injectLazy()
 
-    suspend fun checkUpdate(): List<UpdateDataClass> {
-        val stableJson =
-            json
-                .parseToJsonElement(
-                    network.client
-                        .newCall(
-                            GET(LATEST_STABLE_CHANNEL_URL),
-                        ).await()
-                        .body
-                        .string(),
-                ).jsonObject
-
-        val previewJson =
-            json
-                .parseToJsonElement(
-                    network.client
-                        .newCall(
-                            GET(LATEST_PREVIEW_CHANNEL_URL),
-                        ).await()
-                        .body
-                        .string(),
-                ).jsonObject
+    internal fun parseLatestRelease(jsonBody: String): List<UpdateDataClass> {
+        val releaseJson = runCatching { json.parseToJsonElement(jsonBody).jsonObject }.getOrNull() ?: return emptyList()
+        val tag =
+            releaseJson["tag_name"]
+                ?.jsonPrimitive
+                ?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return emptyList()
+        val url =
+            releaseJson["html_url"]
+                ?.jsonPrimitive
+                ?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: FALLBACK_RELEASE_URL
 
         return listOf(
-            UpdateDataClass(
-                "Stable",
-                stableJson["tag_name"]!!.jsonPrimitive.content,
-                stableJson["html_url"]!!.jsonPrimitive.content,
-            ),
-            UpdateDataClass(
-                "Preview",
-                previewJson["tag_name"]!!.jsonPrimitive.content,
-                previewJson["html_url"]!!.jsonPrimitive.content,
-            ),
+            UpdateDataClass("Stable", tag, url),
+            UpdateDataClass("Preview", tag, url),
         )
     }
+
+    suspend fun checkUpdate(): List<UpdateDataClass> =
+        network.client
+            .newCall(GET(LATEST_RELEASE_URL))
+            .await()
+            .use { response ->
+                if (!response.isSuccessful) {
+                    return emptyList()
+                }
+                parseLatestRelease(response.body.string())
+            }
 }

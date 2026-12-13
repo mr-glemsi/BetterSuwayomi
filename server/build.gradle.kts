@@ -150,15 +150,15 @@ buildConfig {
 
     fun quoteWrap(obj: Any): String = """"$obj""""
 
-    buildConfigField("String", "NAME", quoteWrap(rootProject.name))
-    buildConfigField("String", "VERSION", quoteWrap(getTachideskVersion()))
+    buildConfigField("String", "NAME", quoteWrap("BetterSuwayomi"))
+    buildConfigField("String", "VERSION", quoteWrap(betterSuwayomiVersion))
     buildConfigField("String", "REVISION", quoteWrap(getTachideskRevision()))
-    buildConfigField("String", "BUILD_TYPE", quoteWrap(if (System.getenv("ProductBuildType") == "Stable") "Stable" else "Preview"))
+    buildConfigField("String", "BUILD_TYPE", quoteWrap(if (System.getenv("ProductBuildType") == "Preview") "Preview" else "Stable"))
     buildConfigField("long", "BUILD_TIME", Instant.now().epochSecond.toString())
 
     buildConfigField("String", "WEBUI_TAG", quoteWrap(webUIRevisionTag))
 
-    buildConfigField("String", "GITHUB", quoteWrap("https://github.com/Suwayomi/Suwayomi-Server"))
+    buildConfigField("String", "GITHUB", quoteWrap(betterSuwayomiGithubUrl))
     buildConfigField("String", "DISCORD", quoteWrap("https://discord.gg/DDZdqZWaHA"))
     buildConfigField("String", "JCEF_VERSION", quoteWrap(libs.versions.jcef.get()))
     buildConfigField("String", "JCEF_JBR_RELEASE", quoteWrap(webviewJbrRelease))

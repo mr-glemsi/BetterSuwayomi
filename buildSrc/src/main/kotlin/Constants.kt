@@ -9,6 +9,9 @@ import java.io.BufferedReader
 
 const val MainClass = "suwayomi.tachidesk.MainKt"
 
+const val betterSuwayomiVersion = "v1.0.0"
+const val betterSuwayomiGithubUrl = "https://github.com/mr-glemsi/Suwayomi-Server"
+
 // should be bumped with each stable release
 val getTachideskVersion = { "v2.4.${getCommitCount()}" }
 
