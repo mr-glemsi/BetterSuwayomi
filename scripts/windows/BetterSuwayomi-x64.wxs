@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="BetterSuwayomi"
+    Manufacturer="BetterSuwayomi"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8E3C7A91-4D2B-4F8E-9B61-3A7F2C5D8E40"
+    Scope="perMachine"
+    InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="BetterOrange.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="BetterOrange.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="BetterSuwayomi">
+        <Directory Id="BinDir" Name="bin" />
+        <Directory Id="JreDir" Name="jre" />
+        <Directory Id="WebUiDir" Name="webUI" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="BetterSuwayomi" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Component Id="LauncherExe" Directory="INSTALLDIR" Guid="*">
+      <File Id="BetterSuwayomiExe" Source="$(var.SourceDir)\BetterSuwayomi.exe" KeyPath="yes">
+        <Shortcut
+          Id="ProgramMenuShortcut"
+          Directory="ProgramMenuDir"
+          Name="BetterSuwayomi"
+          WorkingDirectory="INSTALLDIR"
+          Icon="BetterOrange.ico"
+          Advertise="yes"
+          Description="BetterSuwayomi desktop manga reader" />
+        <Shortcut
+          Id="DesktopShortcut"
+          Directory="DesktopFolder"
+          Name="BetterSuwayomi"
+          WorkingDirectory="INSTALLDIR"
+          Icon="BetterOrange.ico"
+          Advertise="yes"
+          Description="BetterSuwayomi desktop manga reader" />
+      </File>
+    </Component>
+
+    <Component Id="AppIconFile" Directory="INSTALLDIR" Guid="*">
+      <File Id="BetterOrangeIcon" Source="$(var.SourceDir)\BetterOrange.ico" KeyPath="yes" />
+    </Component>
+
+    <Component Id="ProgramMenuCleanup" Directory="ProgramMenuDir" Guid="*">
+      <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\BetterSuwayomi\BetterSuwayomi"
+        Name="installed"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+    </Component>
+
+    <ComponentGroup Id="BinFiles" Directory="BinDir">
+      <Files Include="$(var.SourceDir)\bin\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="JreFiles" Directory="JreDir">
+      <Files Include="$(var.SourceDir)\jre\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="WebUiFiles" Directory="WebUiDir">
+      <Files Include="$(var.SourceDir)\webUI\**" />
+    </ComponentGroup>
+
+    <Feature Id="BetterSuwayomi" Title="BetterSuwayomi" Level="1">
+      <ComponentRef Id="LauncherExe" />
+      <ComponentRef Id="AppIconFile" />
+      <ComponentRef Id="ProgramMenuCleanup" />
+      <ComponentGroupRef Id="BinFiles" />
+      <ComponentGroupRef Id="JreFiles" />
+      <ComponentGroupRef Id="WebUiFiles" />
+    </Feature>
+  </Package>
+</Wix>

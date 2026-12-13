@@ -795,6 +795,52 @@ class Launcher : Form {
         return null;
     }
 
+    static void CopyDirectoryRecursive(string sourceDir, string destDir) {
+        Directory.CreateDirectory(destDir);
+        foreach (string file in Directory.GetFiles(sourceDir)) {
+            File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), true);
+        }
+        foreach (string subDir in Directory.GetDirectories(sourceDir)) {
+            CopyDirectoryRecursive(subDir, Path.Combine(destDir, Path.GetFileName(subDir)));
+        }
+    }
+
+    void SyncBundledWebUI() {
+        string bundled = Path.Combine(Application.StartupPath, "webUI");
+        if (!Directory.Exists(bundled)) {
+            return;
+        }
+        string target = Path.Combine(data, "webUI");
+        string bundledRevPath = Path.Combine(bundled, "revision");
+        string targetRevPath = Path.Combine(target, "revision");
+        string bundledRev = File.Exists(bundledRevPath) ? File.ReadAllText(bundledRevPath).Trim() : "";
+        string targetRev = File.Exists(targetRevPath) ? File.ReadAllText(targetRevPath).Trim() : "";
+
+        bool needsSync = !Directory.Exists(target)
+            || !File.Exists(Path.Combine(target, "index.html"))
+            || (bundledRev.Length > 0 && bundledRev != targetRev);
+        if (!needsSync) {
+            return;
+        }
+
+        string staging = target + ".new";
+        string backup = target + ".old";
+        if (Directory.Exists(staging)) {
+            Directory.Delete(staging, true);
+        }
+        CopyDirectoryRecursive(bundled, staging);
+        if (Directory.Exists(backup)) {
+            try { Directory.Delete(backup, true); } catch { }
+        }
+        if (Directory.Exists(target)) {
+            Directory.Move(target, backup);
+        }
+        Directory.Move(staging, target);
+        if (Directory.Exists(backup)) {
+            try { Directory.Delete(backup, true); } catch { }
+        }
+    }
+
     void OpenTarget(string target, bool isDirectory) {
         try {
             if (isDirectory) {
@@ -1700,6 +1746,7 @@ class Launcher : Form {
             }
 
             Directory.CreateDirectory(data);
+            SyncBundledWebUI();
             var lines = repos.Items.Cast<string>().Select(l => l.Trim()).Where(l => l.Length > 0).Distinct().ToArray();
             foreach (string line in lines) {
                 if (!Uri.IsWellFormedUriString(line, UriKind.Absolute) || !line.StartsWith("https://") || line.Contains("\"") || line.Contains("\\")) {
