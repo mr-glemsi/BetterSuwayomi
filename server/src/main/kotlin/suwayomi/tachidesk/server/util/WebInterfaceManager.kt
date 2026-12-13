@@ -840,8 +840,10 @@ object WebInterfaceManager {
         flavor: WebUIFlavor,
         currentVersion: String = getLocalVersion(),
         raiseError: Boolean = false,
-    ): Pair<String, Boolean> =
-        try {
+    ): Pair<String, Boolean> {
+        // A local bundle has no upstream release channel or compatible version to fetch.
+        if (flavor == WebUIFlavor.CUSTOM) return currentVersion to false
+        return try {
             val isServedWebUIForCurrentFlavor = flavor.uiName == getServedWebUIFlavor().uiName
             val latestCompatibleVersion = getLatestCompatibleVersion(flavor)
             val isVersionUpdateAvailable = latestCompatibleVersion != currentVersion
@@ -857,4 +859,5 @@ object WebInterfaceManager {
 
             Pair("", false)
         }
+    }
 }

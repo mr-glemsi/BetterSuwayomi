@@ -15,6 +15,6 @@ val ApplicationRootDir: String
     get(): String {
         return System.getProperty(
             "$CONFIG_PREFIX.server.rootDir",
-            AppDirs { appName = "Tachidesk" }.getUserDataDir(),
+            AppDirs { appName = "BetterSuwayomi" }.getUserDataDir(),
         )
     }

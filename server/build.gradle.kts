@@ -165,6 +165,24 @@ buildConfig {
 }
 
 tasks {
+    named<JavaExec>("run") {
+        val customRootDir = System.getProperty("suwayomi.tachidesk.config.server.rootDir")
+        val customPort = System.getProperty("suwayomi.tachidesk.config.server.port")
+        val profile = rootProject.file("../.test-profiles/Desktop").canonicalFile
+        if (customRootDir == null) {
+            systemProperty("suwayomi.tachidesk.config.server.rootDir", profile.absolutePath)
+            doFirst {
+                check(profile.parentFile.name == ".test-profiles" && profile.resolve("database.mv.db").isFile) {
+                    "Restore an isolated Desktop test profile before running the development server."
+                }
+            }
+        }
+        if (customPort == null && customRootDir == null) {
+            systemProperty("suwayomi.tachidesk.config.server.port", "14567")
+        }
+        maxHeapSize = "4g"
+    }
+
     shadowJar {
         isZip64 = true
         manifest {
@@ -215,6 +233,7 @@ tasks {
                 .get()
                 .asFile.absolutePath,
         )
+        systemProperty("suwayomi.tachidesk.config.server.port", "14567")
         listOf(
             "testDatabaseType" to "databaseType",
             "testDatabaseUrl" to "databaseUrl",

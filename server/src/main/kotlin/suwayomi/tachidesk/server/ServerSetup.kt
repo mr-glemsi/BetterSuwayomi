@@ -84,9 +84,15 @@ import kotlin.random.Random
 
 private val logger = KotlinLogging.logger {}
 
+private fun profileTempDir(dataRoot: String): String {
+    val canonical = runCatching { File(dataRoot).canonicalPath }.getOrDefault(dataRoot)
+    val hash = Integer.toHexString(canonical.hashCode())
+    return "${System.getProperty("java.io.tmpdir")}/BetterSuwayomi-$hash"
+}
+
 class ApplicationDirs(
     val dataRoot: String = ApplicationRootDir,
-    val tempRoot: String = "${System.getProperty("java.io.tmpdir")}/Tachidesk",
+    val tempRoot: String = profileTempDir(dataRoot),
 ) {
     val extensionsRoot = "$dataRoot/extensions"
     val downloadsRoot
