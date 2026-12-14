@@ -3,7 +3,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/mr-glemsi/BetterSuwayomi?label=download&color=ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)
 [![BetterSuwayomi WebUI](https://img.shields.io/badge/WebUI-BetterSuwayomi-ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi-WebUI)
 
-**BetterSuwayomi** is a customized fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), adding quality-of-life features, readable themes, a multilingual Ember Orange desktop launcher, and an isolated Windows installer that runs side-by-side with original Suwayomi without conflicts.
+**BetterSuwayomi** is a customized fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), adding quality-of-life features, readable themes, a multilingual Ember Orange desktop launcher, and a self-contained Windows installer with bundled Java and Electron desktop mode.
 
 ## What's New in BetterSuwayomi
 
@@ -32,16 +32,14 @@
 - **Multi-Language Support & Desktop Launcher**
   - Full **Turkish** localization alongside updated **English** translations in the WebUI.
   - Native Darklaf **Ember Orange** desktop launcher matching upstream Suwayomi's layout with automatic system-language detection across **34 languages**.
-- **Completely Isolated from Original Suwayomi**
-  - Installs cleanly into `C:\Program Files\BetterSuwayomi` with its own Start Menu/Desktop shortcuts, data folder, and port (`24567`), leaving an existing original Suwayomi install (`Suwayomi-Server`, port `4567`) untouched.
 
 ## Quick Download
 
 Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)**:
 
-- **`BetterSuwayomi-v1.0.1-win-x64.msi`** *(Recommended for Windows)* — Self-contained Windows installer with bundled Java 25 runtime, server, multilingual Ember Orange launcher, and BetterSuwayomi WebUI. Opens at `http://127.0.0.1:24567`.
-- **`BetterSuwayomi-v1.0.1-win-x64.zip`** *(Windows Portable)* — Extract and run `BetterSuwayomi.exe` (requires Java 21+).
-- **`BetterSuwayomi-Server-v1.0.1.jar`** *(Linux / macOS / Manual Setup)* — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.1.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** in your `webUI` folder with `server.webUIFlavor = CUSTOM` in `server.conf`.
+- **`BetterSuwayomi-v1.0.2-win-x64.msi`** *(Recommended for Windows)* — Self-contained Windows installer with bundled Java 25 runtime, Electron (`v37.2.5`), server, multilingual Ember Orange launcher, and BetterSuwayomi WebUI. Opens at `http://127.0.0.1:24567`.
+- **`BetterSuwayomi-v1.0.2-win-x64.zip`** *(Windows Portable)* — Extract and run `BetterSuwayomi.exe` (includes Electron `v37.2.5`; requires Java 21+).
+- **`BetterSuwayomi-Server-v1.0.2.jar`** *(Linux / macOS / Manual Setup)* — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.2.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** in your `webUI` folder with `server.webUIFlavor = CUSTOM` in `server.conf`.
 
 ---
 
