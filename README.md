@@ -1,9 +1,9 @@
 # BetterSuwayomi
 
-[![Latest Release](https://img.shields.io/github/v/release/mr-glemsi/Suwayomi-Server?label=download&color=ff7a1a)](https://github.com/mr-glemsi/Suwayomi-Server/releases/latest)
-[![BetterSuwayomi WebUI](https://img.shields.io/badge/WebUI-BetterSuwayomi-ff7a1a)](https://github.com/mr-glemsi/Suwayomi-WebUI)
+[![Latest Release](https://img.shields.io/github/v/release/mr-glemsi/BetterSuwayomi?label=download&color=ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)
+[![BetterSuwayomi WebUI](https://img.shields.io/badge/WebUI-BetterSuwayomi-ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi-WebUI)
 
-**BetterSuwayomi** is a customized fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/Suwayomi-WebUI), adding quality-of-life features, readable themes, a multilingual Ember Orange desktop launcher, and an isolated Windows installer that runs side-by-side with original Suwayomi without conflicts.
+**BetterSuwayomi** is a customized fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), adding quality-of-life features, readable themes, a multilingual Ember Orange desktop launcher, and an isolated Windows installer that runs side-by-side with original Suwayomi without conflicts.
 
 ## What's New in BetterSuwayomi
 
@@ -37,11 +37,11 @@
 
 ## Quick Download
 
-Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/Suwayomi-Server/releases/latest)**:
+Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)**:
 
 - **`BetterSuwayomi-v1.0.1-win-x64.msi`** *(Recommended for Windows)* — Self-contained Windows installer with bundled Java 25 runtime, server, multilingual Ember Orange launcher, and BetterSuwayomi WebUI. Opens at `http://127.0.0.1:24567`.
 - **`BetterSuwayomi-v1.0.1-win-x64.zip`** *(Windows Portable)* — Extract and run `BetterSuwayomi.exe` (requires Java 21+).
-- **`BetterSuwayomi-Server-v1.0.1.jar`** *(Linux / macOS / Manual Setup)* — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.1.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/Suwayomi-WebUI/releases/latest)** in your `webUI` folder with `server.webUIFlavor = CUSTOM` in `server.conf`.
+- **`BetterSuwayomi-Server-v1.0.1.jar`** *(Linux / macOS / Manual Setup)* — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.1.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** in your `webUI` folder with `server.webUIFlavor = CUSTOM` in `server.conf`.
 
 ---
 

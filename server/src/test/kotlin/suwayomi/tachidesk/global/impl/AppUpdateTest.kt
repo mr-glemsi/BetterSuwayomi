@@ -23,18 +23,18 @@ class AppUpdateTest : ApplicationTest() {
             """
             {
               "tag_name": "v1.0.1",
-              "html_url": "https://github.com/mr-glemsi/Suwayomi-Server/releases/tag/v1.0.1"
+              "html_url": "https://github.com/mr-glemsi/BetterSuwayomi/releases/tag/v1.0.1"
             }
             """.trimIndent()
 
         val result = AppUpdate.parseLatestRelease(payload)
         assertEquals(2, result.size)
         assertEquals(
-            UpdateDataClass("Stable", "v1.0.1", "https://github.com/mr-glemsi/Suwayomi-Server/releases/tag/v1.0.1"),
+            UpdateDataClass("Stable", "v1.0.1", "https://github.com/mr-glemsi/BetterSuwayomi/releases/tag/v1.0.1"),
             result[0],
         )
         assertEquals(
-            UpdateDataClass("Preview", "v1.0.1", "https://github.com/mr-glemsi/Suwayomi-Server/releases/tag/v1.0.1"),
+            UpdateDataClass("Preview", "v1.0.1", "https://github.com/mr-glemsi/BetterSuwayomi/releases/tag/v1.0.1"),
             result[1],
         )
     }
