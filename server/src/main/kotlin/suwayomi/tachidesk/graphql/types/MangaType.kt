@@ -13,6 +13,7 @@ import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import graphql.schema.DataFetchingEnvironment
 import org.jetbrains.exposed.v1.core.ResultRow
 import suwayomi.tachidesk.graphql.dataLoaders.MangaChapterStats
+import suwayomi.tachidesk.graphql.queries.MangaRatingType
 import suwayomi.tachidesk.graphql.server.primitives.Cursor
 import suwayomi.tachidesk.graphql.server.primitives.Edge
 import suwayomi.tachidesk.graphql.server.primitives.Node
@@ -78,6 +79,7 @@ class MangaType(
                     "ChaptersForMangaDataLoader",
                 )?.clear(mangaId)
             dataFetchingEnvironment.getDataLoader<Int, List<MangaMetaType>>("MangaMetaDataLoader")?.clear(mangaId)
+            dataFetchingEnvironment.getDataLoader<Int, MangaRatingType?>("MangaCachedRatingDataLoader")?.clear(mangaId)
             dataFetchingEnvironment.getDataLoader<Int, CategoryNodeList>("CategoriesForMangaDataLoader")?.clear(mangaId)
         }
     }
@@ -163,6 +165,9 @@ class MangaType(
 
     fun meta(dataFetchingEnvironment: DataFetchingEnvironment): CompletableFuture<List<MangaMetaType>> =
         dataFetchingEnvironment.getValueFromDataLoader<Int, List<MangaMetaType>>("MangaMetaDataLoader", id)
+
+    fun cachedRating(dataFetchingEnvironment: DataFetchingEnvironment): CompletableFuture<MangaRatingType?> =
+        dataFetchingEnvironment.getValueFromDataLoader<Int, MangaRatingType?>("MangaCachedRatingDataLoader", id)
 
     fun categories(dataFetchingEnvironment: DataFetchingEnvironment): CompletableFuture<CategoryNodeList> =
         dataFetchingEnvironment.getNodeListFromDataLoaders("CategoriesForMangaDataLoader", "CategoryCountForMangaDataLoader", id) {

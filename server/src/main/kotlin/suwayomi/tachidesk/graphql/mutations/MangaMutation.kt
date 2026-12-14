@@ -7,6 +7,8 @@ import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import com.expediagroup.graphql.server.extensions.toGraphQLError
 import graphql.execution.DataFetcherResult
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.LikePattern
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.and
@@ -20,12 +22,14 @@ import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import suwayomi.tachidesk.graphql.directives.RequireAuth
+import suwayomi.tachidesk.graphql.queries.LibraryRatingSyncStatusType
 import suwayomi.tachidesk.graphql.types.ChapterType
 import suwayomi.tachidesk.graphql.types.MangaMetaType
 import suwayomi.tachidesk.graphql.types.MangaType
 import suwayomi.tachidesk.graphql.types.MetaInput
 import suwayomi.tachidesk.manga.impl.Library
 import suwayomi.tachidesk.manga.impl.Manga
+import suwayomi.tachidesk.manga.impl.MangaRating
 import suwayomi.tachidesk.manga.impl.update.IUpdater
 import suwayomi.tachidesk.manga.impl.util.source.SourceGate
 import suwayomi.tachidesk.manga.model.table.ChapterTable
@@ -528,4 +532,33 @@ class MangaMutation {
 
         return DeleteMangaMetasPayload(clientMutationId, allDeletedMetas, mangas)
     }
+
+    data class SyncLibraryRatingsInput(
+        val clientMutationId: String? = null,
+        val categoryId: Int? = null,
+        val forceRefresh: Boolean? = null,
+    )
+
+    data class SyncLibraryRatingsPayload(
+        val clientMutationId: String?,
+        val status: LibraryRatingSyncStatusType,
+    )
+
+    @RequireAuth
+    fun syncLibraryRatings(
+        @GraphQLIgnore
+        userId: Int,
+        input: SyncLibraryRatingsInput,
+    ): CompletableFuture<SyncLibraryRatingsPayload> =
+        future {
+            withContext(Dispatchers.IO) {
+                val status =
+                    MangaRating.startLibraryRatingSync(
+                        userId = userId,
+                        categoryId = input.categoryId,
+                        forceRefresh = input.forceRefresh == true,
+                    )
+                SyncLibraryRatingsPayload(input.clientMutationId, status)
+            }
+        }
 }

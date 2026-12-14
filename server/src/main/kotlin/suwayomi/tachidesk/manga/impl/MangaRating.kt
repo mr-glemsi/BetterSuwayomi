@@ -18,6 +18,11 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.reactivecircus.cache4k.Cache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -36,20 +41,34 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.innerJoin
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.leftJoin
+import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.jetbrains.exposed.v1.jdbc.upsert
+import suwayomi.tachidesk.graphql.queries.LibraryRatingSyncStatusType
 import suwayomi.tachidesk.graphql.queries.MangaRatingType
 import suwayomi.tachidesk.manga.impl.track.Track
 import suwayomi.tachidesk.manga.impl.track.Track.htmlDecode
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
+import suwayomi.tachidesk.manga.model.table.CategoryMangaTable
+import suwayomi.tachidesk.manga.model.table.MangaRatingTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
+import suwayomi.tachidesk.manga.model.table.MangaUserTable
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
+import suwayomi.tachidesk.manga.model.table.getWithUserData
+import suwayomi.tachidesk.manga.model.table.toMangaRatingTypeOrNull
 import uy.kohesive.injekt.injectLazy
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.time.Duration.Companion.hours
@@ -65,6 +84,15 @@ object MangaRating {
     private const val MANGA_UPDATES_SERIES_URL = "https://api.mangaupdates.com/v1/series"
     private const val MATCH_THRESHOLD = 0.78
     private const val NEGATIVE_CACHE_MS = 60L * 60L * 1000L
+    private const val DB_POSITIVE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val DB_NEGATIVE_TTL_MS = 6L * 60L * 60L * 1000L
+    private const val LIBRARY_SYNC_DELAY_MS = 250L
+
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncRunning = AtomicBoolean(false)
+    private val syncTotal = AtomicInteger(0)
+    private val syncProcessed = AtomicInteger(0)
+    private val syncUpdated = AtomicInteger(0)
 
     private val EDITION_TAG_REGEX =
         Regex(
@@ -184,10 +212,13 @@ object MangaRating {
 
     private suspend fun loadCachedOrCoalesced(
         key: String,
+        forceRefresh: Boolean = false,
         loader: suspend () -> MangaRatingType?,
     ): MangaRatingType? {
-        val (hit, cached) = getCachedIfFresh(key)
-        if (hit) return cached
+        if (!forceRefresh) {
+            val (hit, cached) = getCachedIfFresh(key)
+            if (hit) return cached
+        }
 
         val created = CompletableDeferred<MangaRatingType?>()
         val existing = inFlight.putIfAbsent(key, created)
@@ -479,8 +510,11 @@ object MangaRating {
         return bestRating
     }
 
-    private suspend fun fetchAniListById(remoteId: Long): MangaRatingType? =
-        loadCachedOrCoalesced("al:$remoteId") {
+    private suspend fun fetchAniListById(
+        remoteId: Long,
+        forceRefresh: Boolean = false,
+    ): MangaRatingType? =
+        loadCachedOrCoalesced("al:$remoteId", forceRefresh) {
             val payload =
                 buildJsonObject {
                     put("query", ANILIST_MEDIA_BY_ID_QUERY)
@@ -503,8 +537,11 @@ object MangaRating {
             }.getOrNull()
         }
 
-    private suspend fun fetchJikanById(remoteId: Long): MangaRatingType? =
-        loadCachedOrCoalesced("mal:$remoteId") {
+    private suspend fun fetchJikanById(
+        remoteId: Long,
+        forceRefresh: Boolean = false,
+    ): MangaRatingType? =
+        loadCachedOrCoalesced("mal:$remoteId", forceRefresh) {
             runCatching {
                 jikanClient
                     .newCall(GET("$JIKAN_API_URL/$remoteId"))
@@ -520,8 +557,11 @@ object MangaRating {
             }.getOrNull()
         }
 
-    private suspend fun fetchMangaUpdatesById(remoteId: Long): MangaRatingType? =
-        loadCachedOrCoalesced("mu:$remoteId") {
+    private suspend fun fetchMangaUpdatesById(
+        remoteId: Long,
+        forceRefresh: Boolean = false,
+    ): MangaRatingType? =
+        loadCachedOrCoalesced("mu:$remoteId", forceRefresh) {
             runCatching {
                 mangaUpdatesClient
                     .newCall(GET("$MANGA_UPDATES_SERIES_URL/$remoteId"))
@@ -593,7 +633,190 @@ object MangaRating {
         }.getOrNull()
     }
 
-    suspend fun getRating(mangaId: Int): MangaRatingType? {
+    private fun isDbCacheFresh(
+        fetchedAtMs: Long,
+        hasValue: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val ttl = if (hasValue) DB_POSITIVE_TTL_MS else DB_NEGATIVE_TTL_MS
+        return (nowMs - fetchedAtMs) < ttl
+    }
+
+    fun getCachedRatingsByMangaIds(mangaIds: List<Int>): Map<Int, MangaRatingType?> {
+        if (mangaIds.isEmpty()) return emptyMap()
+        return transaction {
+            MangaRatingTable
+                .selectAll()
+                .where { MangaRatingTable.manga inList mangaIds }
+                .associate { row -> row[MangaRatingTable.manga].value to row.toMangaRatingTypeOrNull() }
+        }
+    }
+
+    internal fun persistRating(
+        mangaId: Int,
+        rating: MangaRatingType?,
+        fetchedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        transaction {
+            MangaRatingTable.upsert(MangaRatingTable.manga) {
+                it[MangaRatingTable.manga] = mangaId
+                it[MangaRatingTable.provider] = rating?.provider
+                it[MangaRatingTable.iconUrl] = rating?.iconUrl
+                it[MangaRatingTable.score] = rating?.score
+                it[MangaRatingTable.maxScore] = rating?.maxScore
+                it[MangaRatingTable.normalizedScore] = rating?.normalizedScore
+                it[MangaRatingTable.displayScore] = rating?.displayScore
+                it[MangaRatingTable.voteCount] = rating?.voteCount
+                it[MangaRatingTable.url] = rating?.url
+                it[MangaRatingTable.matchedTitle] = rating?.matchedTitle
+                it[MangaRatingTable.fetchedAt] = fetchedAtMs
+            }
+        }
+    }
+
+    private fun readFreshDbCache(mangaId: Int): Pair<Boolean, MangaRatingType?> =
+        transaction {
+            val row =
+                MangaRatingTable
+                    .selectAll()
+                    .where { MangaRatingTable.manga eq mangaId }
+                    .firstOrNull()
+                    ?: return@transaction false to null
+
+            val rating = row.toMangaRatingTypeOrNull()
+            if (!isDbCacheFresh(row[MangaRatingTable.fetchedAt], rating != null)) {
+                return@transaction false to null
+            }
+            true to rating
+        }
+
+    fun getLibraryRatingSyncStatus(): LibraryRatingSyncStatusType =
+        LibraryRatingSyncStatusType(
+            running = syncRunning.get(),
+            total = syncTotal.get(),
+            processed = syncProcessed.get(),
+            updated = syncUpdated.get(),
+        )
+
+    fun startLibraryRatingSync(
+        userId: Int,
+        categoryId: Int? = null,
+        forceRefresh: Boolean = false,
+    ): LibraryRatingSyncStatusType {
+        if (!syncRunning.compareAndSet(false, true)) {
+            return getLibraryRatingSyncStatus()
+        }
+
+        val targetIds =
+            try {
+                val defaultCategoryId = Category.getDefaultCategoryId(userId)
+                val libraryIds =
+                    transaction {
+                        when {
+                            categoryId == null ->
+                                MangaTable
+                                    .getWithUserData(userId)
+                                    .select(MangaTable.id)
+                                    .where { MangaUserTable.inLibrary eq true }
+                                    .map { it[MangaTable.id].value }
+
+                            categoryId == defaultCategoryId || categoryId == 0 ->
+                                MangaTable
+                                    .getWithUserData(userId)
+                                    .leftJoin(
+                                        CategoryMangaTable,
+                                        onColumn = { MangaTable.id },
+                                        otherColumn = { CategoryMangaTable.manga },
+                                        additionalConstraint = { CategoryMangaTable.user eq userId },
+                                    ).select(MangaTable.id)
+                                    .where { MangaUserTable.inLibrary eq true }
+                                    .andWhere { CategoryMangaTable.manga.isNull() }
+                                    .map { it[MangaTable.id].value }
+
+                            else ->
+                                CategoryMangaTable
+                                    .innerJoin(MangaTable.getWithUserData(userId))
+                                    .select(MangaTable.id)
+                                    .where {
+                                        (CategoryMangaTable.category eq categoryId) and
+                                            (CategoryMangaTable.user eq userId) and
+                                            (MangaUserTable.inLibrary eq true)
+                                    }.map { it[MangaTable.id].value }
+                        }.distinct()
+                    }
+
+                if (libraryIds.isEmpty()) {
+                    emptyList()
+                } else if (forceRefresh) {
+                    libraryIds
+                } else {
+                    val now = System.currentTimeMillis()
+                    val freshIds =
+                        transaction {
+                            MangaRatingTable
+                                .select(MangaRatingTable.manga, MangaRatingTable.provider, MangaRatingTable.fetchedAt)
+                                .where { MangaRatingTable.manga inList libraryIds }
+                                .mapNotNull { row ->
+                                    val fresh =
+                                        isDbCacheFresh(
+                                            row[MangaRatingTable.fetchedAt],
+                                            row[MangaRatingTable.provider] != null,
+                                            now,
+                                        )
+                                    if (fresh) row[MangaRatingTable.manga].value else null
+                                }.toHashSet()
+                        }
+                    libraryIds.filterNot { it in freshIds }
+                }
+            } catch (e: Throwable) {
+                syncRunning.set(false)
+                throw e
+            }
+
+        if (targetIds.isEmpty()) {
+            syncTotal.set(0)
+            syncProcessed.set(0)
+            syncUpdated.set(0)
+            syncRunning.set(false)
+            return getLibraryRatingSyncStatus()
+        }
+
+        syncTotal.set(targetIds.size)
+        syncProcessed.set(0)
+        syncUpdated.set(0)
+
+        syncScope.launch {
+            try {
+                for ((index, id) in targetIds.withIndex()) {
+                    val result =
+                        runCatching {
+                            getRating(id, forceRefresh = forceRefresh)
+                        }.getOrNull()
+                    syncProcessed.incrementAndGet()
+                    if (result != null) {
+                        syncUpdated.incrementAndGet()
+                    }
+                    if (index < targetIds.lastIndex) {
+                        delay(LIBRARY_SYNC_DELAY_MS)
+                    }
+                }
+            } finally {
+                syncRunning.set(false)
+            }
+        }
+
+        return getLibraryRatingSyncStatus()
+    }
+
+    suspend fun getRating(
+        mangaId: Int,
+        forceRefresh: Boolean = false,
+    ): MangaRatingType? {
+        if (!forceRefresh) {
+            val (dbHit, dbRating) = readFreshDbCache(mangaId)
+            if (dbHit) return dbRating
+        }
+
         val lookup =
             transaction {
                 val title =
@@ -625,25 +848,30 @@ object MangaRating {
 
         val (rawTitle, boundRemoteIds) = lookup
 
-        boundRemoteIds[TrackerManager.ANILIST]?.let { remoteId ->
-            fetchAniListById(remoteId)?.let { return it }
-        }
-        boundRemoteIds[TrackerManager.MYANIMELIST]?.let { remoteId ->
-            fetchJikanById(remoteId)?.let { return it }
-        }
-        boundRemoteIds[TrackerManager.MANGA_UPDATES]?.let { remoteId ->
-            fetchMangaUpdatesById(remoteId)?.let { return it }
-        }
+        val resolved =
+            boundRemoteIds[TrackerManager.ANILIST]?.let { fetchAniListById(it, forceRefresh) }
+                ?: boundRemoteIds[TrackerManager.MYANIMELIST]?.let { fetchJikanById(it, forceRefresh) }
+                ?: boundRemoteIds[TrackerManager.MANGA_UPDATES]?.let { fetchMangaUpdatesById(it, forceRefresh) }
+                ?: run {
+                    val cleanedTitle = cleanSearchTitle(rawTitle)
+                    val normalized = normalizeTitleForCompare(cleanedTitle)
+                    if (normalized.length < 2) {
+                        null
+                    } else {
+                        val titleKey = "title:$normalized"
+                        loadCachedOrCoalesced(titleKey, forceRefresh) {
+                            searchAniListByTitle(cleanedTitle)
+                                ?: searchJikanByTitle(cleanedTitle)
+                                ?: searchMangaUpdatesByTitle(cleanedTitle)
+                        }
+                    }
+                }
 
-        val cleanedTitle = cleanSearchTitle(rawTitle)
-        val normalized = normalizeTitleForCompare(cleanedTitle)
-        if (normalized.length < 2) return null
-
-        val titleKey = "title:$normalized"
-        return loadCachedOrCoalesced(titleKey) {
-            searchAniListByTitle(cleanedTitle)
-                ?: searchJikanByTitle(cleanedTitle)
-                ?: searchMangaUpdatesByTitle(cleanedTitle)
+        runCatching {
+            persistRating(mangaId, resolved)
+        }.onFailure { e ->
+            logger.debug(e) { "Failed to persist manga rating for manga $mangaId" }
         }
+        return resolved
     }
 }

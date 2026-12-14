@@ -161,6 +161,7 @@ class BackupMutation {
 
     data class InstallMissingExtensionsFromLibraryInput(
         val clientMutationId: String? = null,
+        val sourceIds: List<Long>? = null,
     )
 
     data class InstallMissingExtensionsFromLibraryPayload(
@@ -184,6 +185,7 @@ class BackupMutation {
         }
 
         val clientMutationId = input?.clientMutationId
+        val requestedSourceIds = input?.sourceIds?.takeIf { it.isNotEmpty() }?.distinct()
 
         return future {
             val missingSources =
@@ -193,14 +195,21 @@ class BackupMutation {
                             .select(SourceTable.id)
                             .mapTo(HashSet()) { it[SourceTable.id].value }
 
-                    MangaTable
-                        .getWithUserData(userId)
-                        .select(MangaTable.sourceReference)
-                        .where { MangaUserTable.inLibrary eq true }
-                        .withDistinct()
-                        .map { it[MangaTable.sourceReference] }
+                    val candidateIds =
+                        requestedSourceIds
+                            ?: MangaTable
+                                .getWithUserData(userId)
+                                .select(MangaTable.sourceReference)
+                                .where { MangaUserTable.inLibrary eq true }
+                                .withDistinct()
+                                .map { it[MangaTable.sourceReference] }
+
+                    candidateIds
+                        .asSequence()
+                        .distinct()
                         .filter { it !in installedSourceIds && it != LocalSource.ID }
                         .map { MissingLibrarySource(it, it.toString()) }
+                        .toList()
                 }
 
             if (missingSources.isEmpty()) {

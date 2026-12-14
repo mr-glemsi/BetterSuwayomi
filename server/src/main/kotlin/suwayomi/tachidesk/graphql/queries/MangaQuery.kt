@@ -72,6 +72,14 @@ data class MangaRatingType(
     val voteCount: Int? = null,
     val url: String? = null,
     val matchedTitle: String? = null,
+    val normalizedScore: Double = if (maxScore > 0) (score / maxScore) * 100.0 else 0.0,
+)
+
+data class LibraryRatingSyncStatusType(
+    val running: Boolean,
+    val total: Int,
+    val processed: Int,
+    val updated: Int,
 )
 
 class MangaQuery {
@@ -88,6 +96,9 @@ class MangaQuery {
                 MangaRating.getRating(mangaId)
             }
         }
+
+    @RequireAuth
+    fun libraryRatingSyncStatus(): LibraryRatingSyncStatusType = MangaRating.getLibraryRatingSyncStatus()
 
     enum class MangaOrderBy(
         override val column: Column<*>,

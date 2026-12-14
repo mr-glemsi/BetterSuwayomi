@@ -7,12 +7,20 @@ package suwayomi.tachidesk.manga.impl
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import graphql.schema.GraphQLObjectType
 import kotlinx.coroutines.runBlocking
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insertAndGetId
+import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.TestInstance
+import suwayomi.tachidesk.graphql.queries.MangaRatingType
 import suwayomi.tachidesk.graphql.server.GraphQLSchemaProvider
 import suwayomi.tachidesk.manga.impl.track.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
+import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.test.ApplicationTest
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -25,6 +33,9 @@ class MangaRatingTest : ApplicationTest() {
     fun `GraphQL schema registers mangaRating query cleanly`() {
         val schema = runBlocking { GraphQLSchemaProvider.getSchema() }
         assertNotNull(schema.queryType.getFieldDefinition("mangaRating"))
+        assertNotNull(schema.queryType.getFieldDefinition("libraryRatingSyncStatus"))
+        assertNotNull(schema.mutationType?.getFieldDefinition("syncLibraryRatings"))
+        assertNotNull((schema.getType("MangaType") as? GraphQLObjectType)?.getFieldDefinition("cachedRating"))
     }
     @Test
     fun `cleanSearchTitle strips edition and language tags`() {
@@ -223,5 +234,59 @@ class MangaRatingTest : ApplicationTest() {
         assertEquals("8.85", altRating.displayScore)
         assertEquals("Jeonjijeok Dokja Sijeom", altRating.matchedTitle)
         assertNull(MangaRating.parseMangaUpdatesSearchResponse("Completely Unrelated Title", json))
+    }
+
+    @Test
+    fun `persistRating and getCachedRatingsByMangaIds roundtrip positive and negative entries`() {
+        val (mangaIdA, mangaIdB) =
+            transaction {
+                val suffix = System.nanoTime()
+                val a =
+                    MangaTable
+                        .insertAndGetId {
+                            it[title] = "Rating Test A"
+                            it[url] = "/rating-test-a-$suffix"
+                            it[sourceReference] = 1L
+                        }.value
+                val b =
+                    MangaTable
+                        .insertAndGetId {
+                            it[title] = "Rating Test B"
+                            it[url] = "/rating-test-b-$suffix"
+                            it[sourceReference] = 1L
+                        }.value
+                a to b
+            }
+
+        try {
+            val sample =
+                MangaRatingType(
+                    provider = "MyAnimeList",
+                    iconUrl = "/api/v1/tracker/1/icon",
+                    score = 8.65,
+                    maxScore = 10,
+                    displayScore = "8.65",
+                    voteCount = 12345,
+                    url = "https://myanimelist.net/manga/1",
+                    matchedTitle = "Rating Test A",
+                )
+            MangaRating.persistRating(mangaIdA, sample)
+            MangaRating.persistRating(mangaIdB, null)
+
+            val map = MangaRating.getCachedRatingsByMangaIds(listOf(mangaIdA, mangaIdB))
+            val loadedA = map[mangaIdA]
+            assertNotNull(loadedA)
+            assertEquals("MyAnimeList", loadedA.provider)
+            assertEquals("8.65", loadedA.displayScore)
+            assertTrue(abs(loadedA.score - 8.65) < 0.001)
+            assertTrue(abs(loadedA.normalizedScore - 86.5) < 0.001)
+            assertEquals(12345, loadedA.voteCount)
+            assertNull(map[mangaIdB])
+        } finally {
+            transaction {
+                MangaTable.deleteWhere { MangaTable.id eq mangaIdA }
+                MangaTable.deleteWhere { MangaTable.id eq mangaIdB }
+            }
+        }
     }
 }

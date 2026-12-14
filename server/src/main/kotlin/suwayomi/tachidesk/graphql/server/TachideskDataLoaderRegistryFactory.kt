@@ -38,6 +38,7 @@ import suwayomi.tachidesk.graphql.dataLoaders.MangaDataLoader
 import suwayomi.tachidesk.graphql.dataLoaders.MangaForCategoryDataLoader
 import suwayomi.tachidesk.graphql.dataLoaders.MangaForSourceDataLoader
 import suwayomi.tachidesk.graphql.dataLoaders.MangaMetaDataLoader
+import suwayomi.tachidesk.graphql.dataLoaders.MangaCachedRatingDataLoader
 import suwayomi.tachidesk.graphql.dataLoaders.PermissionsForUserDataLoader
 import suwayomi.tachidesk.graphql.dataLoaders.RolesForUserDataLoader
 import suwayomi.tachidesk.graphql.dataLoaders.SourceDataLoader
@@ -73,6 +74,7 @@ class TachideskDataLoaderRegistryFactory {
                 GlobalMetaDataLoader(),
                 ChapterMetaDataLoader(),
                 MangaMetaDataLoader(),
+                MangaCachedRatingDataLoader(),
                 MangaForCategoryDataLoader(),
                 MangaCountForCategoryDataLoader(),
                 MangaForSourceDataLoader(),
