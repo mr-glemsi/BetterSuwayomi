@@ -40,6 +40,7 @@ import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import suwayomi.tachidesk.graphql.queries.MangaRatingType
 import suwayomi.tachidesk.manga.impl.track.Track
+import suwayomi.tachidesk.manga.impl.track.Track.htmlDecode
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
@@ -61,6 +62,7 @@ object MangaRating {
 
     private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
     private const val JIKAN_API_URL = "https://api.jikan.moe/v4/manga"
+    private const val MANGA_UPDATES_SERIES_URL = "https://api.mangaupdates.com/v1/series"
     private const val MATCH_THRESHOLD = 0.78
     private const val NEGATIVE_CACHE_MS = 60L * 60L * 1000L
 
@@ -72,6 +74,7 @@ object MangaRating {
     private val POSSESSIVE_S_REGEX = Regex("""['’]s\b""", RegexOption.IGNORE_CASE)
     private val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]+""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val HTML_TAG_REGEX = Regex("<[^>]+>")
 
     private const val ANILIST_MEDIA_BY_ID_QUERY =
         """
@@ -146,6 +149,13 @@ object MangaRating {
     }
 
     private val jikanClient by lazy {
+        client
+            .newBuilder()
+            .rateLimit(permits = 2, period = 1.seconds)
+            .build()
+    }
+
+    private val mangaUpdatesClient by lazy {
         client
             .newBuilder()
             .rateLimit(permits = 2, period = 1.seconds)
@@ -405,6 +415,70 @@ object MangaRating {
         return bestRating
     }
 
+    private fun String.decodeMangaUpdatesTitle(): String? =
+        replace(HTML_TAG_REGEX, "")
+            .htmlDecode()
+            .trim()
+            .takeIf { it.isNotEmpty() }
+
+    internal fun parseMangaUpdatesSeries(recordObj: JsonObject): MangaRatingType? {
+        val score = recordObj.doubleOrNull("bayesian_rating")?.takeIf { it > 0.0 } ?: return null
+        val votes = recordObj.intOrNull("rating_votes")?.takeIf { it > 0 }
+        val matchedTitle = recordObj.stringOrNull("title")?.decodeMangaUpdatesTitle()
+
+        return MangaRatingType(
+            provider = "MangaUpdates",
+            iconUrl = Track.proxyThumbnailUrl(TrackerManager.MANGA_UPDATES),
+            score = score,
+            maxScore = 10,
+            displayScore = String.format(Locale.US, "%.2f", score),
+            voteCount = votes,
+            url = recordObj.stringOrNull("url"),
+            matchedTitle = matchedTitle,
+        )
+    }
+
+    private fun extractMangaUpdatesTitles(
+        resultObj: JsonObject,
+        recordObj: JsonObject,
+    ): List<String> {
+        val result = mutableListOf<String>()
+        recordObj.stringOrNull("title")?.decodeMangaUpdatesTitle()?.let(result::add)
+        resultObj.stringOrNull("hit_title")?.decodeMangaUpdatesTitle()?.let(result::add)
+        (recordObj["associated"] as? JsonArray)?.forEach { entry ->
+            (entry as? JsonObject)?.stringOrNull("title")?.decodeMangaUpdatesTitle()?.let(result::add)
+        }
+        return result
+    }
+
+    internal fun parseMangaUpdatesSearchResponse(
+        queryTitle: String,
+        jsonBody: String,
+    ): MangaRatingType? {
+        val root = runCatching { parserJson.parseToJsonElement(jsonBody).jsonObject }.getOrNull() ?: return null
+        val results = root["results"] as? JsonArray ?: return null
+
+        var bestRating: MangaRatingType? = null
+        var bestMatchScore = 0.0
+        var bestVotes = -1
+
+        for (element in results) {
+            val resultObj = element as? JsonObject ?: continue
+            val recordObj = resultObj["record"] as? JsonObject ?: continue
+            val rating = parseMangaUpdatesSeries(recordObj) ?: continue
+            val matchScore = titleMatchScore(queryTitle, extractMangaUpdatesTitles(resultObj, recordObj))
+            if (matchScore < MATCH_THRESHOLD) continue
+
+            val votes = rating.voteCount ?: 0
+            if (matchScore > bestMatchScore || (matchScore == bestMatchScore && votes > bestVotes)) {
+                bestRating = rating
+                bestMatchScore = matchScore
+                bestVotes = votes
+            }
+        }
+        return bestRating
+    }
+
     private suspend fun fetchAniListById(remoteId: Long): MangaRatingType? =
         loadCachedOrCoalesced("al:$remoteId") {
             val payload =
@@ -446,6 +520,23 @@ object MangaRating {
             }.getOrNull()
         }
 
+    private suspend fun fetchMangaUpdatesById(remoteId: Long): MangaRatingType? =
+        loadCachedOrCoalesced("mu:$remoteId") {
+            runCatching {
+                mangaUpdatesClient
+                    .newCall(GET("$MANGA_UPDATES_SERIES_URL/$remoteId"))
+                    .await()
+                    .use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val root = parserJson.parseToJsonElement(response.body.string()).jsonObject
+                        parseMangaUpdatesSeries(root)
+                    }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                logger.debug(e) { "Failed to fetch MangaUpdates rating for series $remoteId" }
+            }.getOrNull()
+        }
+
     private suspend fun searchAniListByTitle(cleanedTitle: String): MangaRatingType? {
         val payload =
             buildJsonObject {
@@ -482,6 +573,26 @@ object MangaRating {
         }.getOrNull()
     }
 
+    private suspend fun searchMangaUpdatesByTitle(cleanedTitle: String): MangaRatingType? {
+        val payload =
+            buildJsonObject {
+                put("search", cleanedTitle)
+                put("perpage", 5)
+            }
+        return runCatching {
+            mangaUpdatesClient
+                .newCall(POST("$MANGA_UPDATES_SERIES_URL/search", body = payload.toString().toRequestBody(jsonMime)))
+                .await()
+                .use { response ->
+                    if (!response.isSuccessful) return@use null
+                    parseMangaUpdatesSearchResponse(cleanedTitle, response.body.string())
+                }
+        }.onFailure { e ->
+            if (e is CancellationException) throw e
+            logger.debug(e) { "MangaUpdates title rating search failed for '$cleanedTitle'" }
+        }.getOrNull()
+    }
+
     suspend fun getRating(mangaId: Int): MangaRatingType? {
         val lookup =
             transaction {
@@ -498,7 +609,14 @@ object MangaRating {
                         .select(TrackRecordTable.trackerId, TrackRecordTable.remoteId)
                         .where {
                             (TrackRecordTable.mangaId eq mangaId) and
-                                (TrackRecordTable.trackerId inList listOf(TrackerManager.ANILIST, TrackerManager.MYANIMELIST)) and
+                                (
+                                    TrackRecordTable.trackerId inList
+                                        listOf(
+                                            TrackerManager.ANILIST,
+                                            TrackerManager.MYANIMELIST,
+                                            TrackerManager.MANGA_UPDATES,
+                                        )
+                                ) and
                                 (TrackRecordTable.remoteId greater 0L)
                         }.associate { it[TrackRecordTable.trackerId] to it[TrackRecordTable.remoteId] }
 
@@ -513,6 +631,9 @@ object MangaRating {
         boundRemoteIds[TrackerManager.MYANIMELIST]?.let { remoteId ->
             fetchJikanById(remoteId)?.let { return it }
         }
+        boundRemoteIds[TrackerManager.MANGA_UPDATES]?.let { remoteId ->
+            fetchMangaUpdatesById(remoteId)?.let { return it }
+        }
 
         val cleanedTitle = cleanSearchTitle(rawTitle)
         val normalized = normalizeTitleForCompare(cleanedTitle)
@@ -520,7 +641,9 @@ object MangaRating {
 
         val titleKey = "title:$normalized"
         return loadCachedOrCoalesced(titleKey) {
-            searchAniListByTitle(cleanedTitle) ?: searchJikanByTitle(cleanedTitle)
+            searchAniListByTitle(cleanedTitle)
+                ?: searchJikanByTitle(cleanedTitle)
+                ?: searchMangaUpdatesByTitle(cleanedTitle)
         }
     }
 }

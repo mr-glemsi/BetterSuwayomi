@@ -10,6 +10,8 @@ package suwayomi.tachidesk.manga.impl
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.TestInstance
 import suwayomi.tachidesk.graphql.server.GraphQLSchemaProvider
+import suwayomi.tachidesk.manga.impl.track.Track
+import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.test.ApplicationTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -146,5 +148,80 @@ class MangaRatingTest : ApplicationTest() {
         assertEquals(385000, rating.voteCount)
         assertEquals("https://myanimelist.net/manga/2/Berserk", rating.url)
         assertNull(MangaRating.parseJikanSearchResponse("Nonexistent Title", json))
+    }
+
+    @Test
+    fun `parseMangaUpdatesSearchResponse extracts bayesian rating, votes, hit_title matches, and HTML entities`() {
+        val json =
+            """
+            {
+              "results": [
+                {
+                  "record": {
+                    "series_id": 111,
+                    "title": "Unrelated Manga",
+                    "url": "https://www.mangaupdates.com/series/abc/unrelated",
+                    "bayesian_rating": 9.10,
+                    "rating_votes": 5000
+                  },
+                  "hit_title": "Unrelated Hit"
+                },
+                {
+                  "record": {
+                    "series_id": 222,
+                    "title": "Solo Leveling",
+                    "url": "https://www.mangaupdates.com/series/zero/solo",
+                    "bayesian_rating": 0,
+                    "rating_votes": 100
+                  },
+                  "hit_title": "Solo Leveling"
+                },
+                {
+                  "record": {
+                    "series_id": 15180124327,
+                    "title": "Na Honjaman Level Up &amp; More",
+                    "url": "https://www.mangaupdates.com/series/6z1uqw7/solo-leveling",
+                    "bayesian_rating": 8.47,
+                    "rating_votes": 2333
+                  },
+                  "hit_title": "<em>Solo</em> Leveling&#039;s Story"
+                }
+              ]
+            }
+            """.trimIndent()
+
+        val rating = MangaRating.parseMangaUpdatesSearchResponse("Solo Levelings Story", json)
+        assertNotNull(rating)
+        assertEquals("MangaUpdates", rating.provider)
+        assertEquals(Track.proxyThumbnailUrl(TrackerManager.MANGA_UPDATES), rating.iconUrl)
+        assertEquals("8.47", rating.displayScore)
+        assertEquals(10, rating.maxScore)
+        assertEquals(2333, rating.voteCount)
+        assertEquals("https://www.mangaupdates.com/series/6z1uqw7/solo-leveling", rating.url)
+        assertEquals("Na Honjaman Level Up & More", rating.matchedTitle)
+
+        val exactAltJson =
+            """
+            {
+              "results": [
+                {
+                  "record": {
+                    "series_id": 333,
+                    "title": "Jeonjijeok Dokja Sijeom",
+                    "url": "https://www.mangaupdates.com/series/orv",
+                    "bayesian_rating": 8.85,
+                    "rating_votes": 900
+                  },
+                  "hit_title": "Omniscient Reader&#039;s Viewpoint"
+                }
+              ]
+            }
+            """.trimIndent()
+
+        val altRating = MangaRating.parseMangaUpdatesSearchResponse("Omniscient Reader's Viewpoint", exactAltJson)
+        assertNotNull(altRating)
+        assertEquals("8.85", altRating.displayScore)
+        assertEquals("Jeonjijeok Dokja Sijeom", altRating.matchedTitle)
+        assertNull(MangaRating.parseMangaUpdatesSearchResponse("Completely Unrelated Title", json))
     }
 }
