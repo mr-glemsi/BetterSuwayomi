@@ -9,6 +9,7 @@ package suwayomi.tachidesk.global.impl
 
 import eu.kanade.tachiyomi.AppInfo
 import org.junit.jupiter.api.TestInstance
+import suwayomi.tachidesk.server.generated.BuildConfig
 import suwayomi.tachidesk.test.ApplicationTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -46,7 +47,9 @@ class AppUpdateTest : ApplicationTest() {
 
     @Test
     fun `AppInfo keeps valid extension version format`() {
-        assertEquals("1.0.0", AppInfo.getVersionName())
-        assertEquals(100, AppInfo.getVersionCode())
+        val expectedName = BuildConfig.VERSION.removePrefix("v")
+        assertTrue(Regex("""\d+\.\d+\.\d+""").matches(expectedName))
+        assertEquals(expectedName, AppInfo.getVersionName())
+        assertEquals(expectedName.replace(".", "").toInt(), AppInfo.getVersionCode())
     }
 }

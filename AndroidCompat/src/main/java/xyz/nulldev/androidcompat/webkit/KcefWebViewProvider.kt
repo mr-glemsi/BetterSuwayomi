@@ -237,6 +237,16 @@ class KcefWebViewProvider(
     }
 
     private inner class LifeSpanHandler : CefLifeSpanHandlerAdapter() {
+        override fun onBeforePopup(
+            browser: CefBrowser,
+            frame: CefFrame,
+            targetUrl: String,
+            targetFrameName: String,
+        ): Boolean {
+            Log.d(TAG, "Blocked headless WebView popup: $targetUrl")
+            return true
+        }
+
         override fun onAfterCreated(browser: CefBrowser) {
             backgroundScope
                 .launch(Dispatchers.IO) {

@@ -4,14 +4,17 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -30,12 +33,18 @@ import org.cef.handler.CefLifeSpanHandlerAdapter
 import org.cef.handler.CefLoadHandler
 import org.cef.handler.CefLoadHandlerAdapter
 import org.cef.handler.CefRenderHandlerAdapter
+import org.cef.handler.CefRequestHandlerAdapter
+import org.cef.handler.CefResourceRequestHandler
+import org.cef.handler.CefResourceRequestHandlerAdapter
 import org.cef.input.CefTouchEvent
+import org.cef.misc.BoolRef
 import org.cef.network.CefCookie
 import org.cef.network.CefCookieManager
+import org.cef.network.CefRequest
 import uy.kohesive.injekt.injectLazy
 import xyz.nulldev.androidcompat.webkit.CefHelper
 import xyz.nulldev.androidcompat.webkit.dispose
+import xyz.nulldev.androidcompat.webkit.evaluateJavaScript
 import xyz.nulldev.androidcompat.webkit.evaluateJavaScriptDecoded
 import java.awt.Component
 import java.awt.HeadlessException
@@ -52,8 +61,10 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
@@ -77,6 +88,23 @@ class KcefWebView {
     private var height = 1000
     private var initialized = false
     private var initialUrl: String? = null
+    private val sessionDisabledHosts = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var currentUrl: String = ""
+
+    @Volatile
+    private var currentHost: String = ""
+    private val blockedCount = AtomicInteger(0)
+
+    @Volatile
+    private var antiAdblockDetected = false
+
+    @Volatile
+    private var adBlockCheckJob: Job? = null
+
+    @Volatile
+    private var cosmeticRetryJob: Job? = null
 
     companion object {
         private val networkHelper: NetworkHelper by injectLazy()
@@ -142,8 +170,35 @@ class KcefWebView {
         val content: String,
     ) : Event()
 
+    @Serializable
+    @SerialName("adBlockState")
+    private data class AdBlockStateEvent(
+        val host: String,
+        val enabled: Boolean,
+        val permanentDisabled: Boolean,
+        val blockedCount: Int,
+        val antiAdblockDetected: Boolean,
+    ) : Event()
+
     private inner class LifeSpanHandler : CefLifeSpanHandlerAdapter() {
+        override fun onBeforePopup(
+            browser: CefBrowser?,
+            frame: CefFrame?,
+            targetUrl: String?,
+            targetFrameName: String?,
+        ): Boolean {
+            logger.debug { "Blocked WebView popup: $targetUrl" }
+            if (currentHost.isNotEmpty()) {
+                blockedCount.incrementAndGet()
+                notifyAdBlockState()
+            }
+            return true
+        }
+
         override fun onAfterCreated(browser: CefBrowser) {
+            if (synchronized(initLock) { initialized }) {
+                return
+            }
             val finishInit = {
                 val urlToLoad =
                     synchronized(initLock) {
@@ -217,6 +272,7 @@ class KcefWebView {
             url: String,
         ) {
             if (!frame.isMain) return
+            updateCurrentPage(url, forceReset = false)
             this@KcefWebView.browser.evaluateJavaScriptDecoded("document.title") {
                 WebView.notifyAllClients(
                     Json.encodeToString<Event>(
@@ -246,7 +302,17 @@ class KcefWebView {
             httpStatusCode: Int,
         ) {
             logger.trace { "Load event: ${frame.name} - ${frame.url}" }
-            if (httpStatusCode > 0 && frame.isMain) handleLoad(frame.url, httpStatusCode)
+            if (httpStatusCode > 0 && frame.isMain) {
+                updateCurrentPage(frame.url, forceReset = false)
+                handleLoad(frame.url, httpStatusCode)
+                if (httpStatusCode in 200..399) {
+                    if (isAdBlockEnabled(currentHost) && !WebViewAdBlocker.isChallengeUrl(frame.url)) {
+                        injectCosmeticCss()
+                        scheduleCosmeticRetry()
+                    }
+                    scheduleAntiAdblockCheck()
+                }
+            }
             flush()
         }
 
@@ -261,15 +327,63 @@ class KcefWebView {
         }
     }
 
+    private inner class ResourceRequestHandler : CefResourceRequestHandlerAdapter() {
+        override fun onBeforeResourceLoad(
+            browser: CefBrowser?,
+            frame: CefFrame?,
+            request: CefRequest?,
+        ): Boolean {
+            val req = request ?: return false
+            val url = req.url ?: return false
+            val pageUrl = currentUrl.ifBlank { frame?.url }
+            val resourceType = req.resourceType
+            val isMainDocument =
+                resourceType == CefRequest.ResourceType.RT_MAIN_FRAME ||
+                    resourceType == CefRequest.ResourceType.RT_NAVIGATION_PRELOAD_MAIN_FRAME
+            if (WebViewAdBlocker.shouldBlockResource(url, pageUrl, isMainDocument, sessionDisabledHosts)) {
+                blockedCount.incrementAndGet()
+                notifyAdBlockState()
+                return true
+            }
+            return false
+        }
+    }
+
+    private inner class RequestHandler : CefRequestHandlerAdapter() {
+        private val resourceHandler = ResourceRequestHandler()
+
+        override fun getResourceRequestHandler(
+            browser: CefBrowser?,
+            frame: CefFrame?,
+            request: CefRequest?,
+            isNavigation: Boolean,
+            isDownload: Boolean,
+            requestInitiator: String?,
+            disableDefaultHandling: BoolRef?,
+        ): CefResourceRequestHandler? {
+            val resourceType = request?.resourceType
+            if (isNavigation &&
+                (resourceType == CefRequest.ResourceType.RT_MAIN_FRAME ||
+                    resourceType == CefRequest.ResourceType.RT_NAVIGATION_PRELOAD_MAIN_FRAME)
+            ) {
+                return null
+            }
+            return resourceHandler
+        }
+    }
+
     // Loosely based on
     // https://github.com/JetBrains/jcef/blob/main/java/org/cef/browser/CefBrowserOsr.java
     private inner class RenderHandler : CefRenderHandlerAdapter() {
         private val lock = Any()
+        private val encodeLock = Any()
+        private var disposed = false
         private var pixels = IntArray(0)
         private var pixelsWidth = 0
         private var pixelsHeight = 0
         private var hasNewPixels = false
         private var image: BufferedImage? = null
+        private val encodeBuffer = ByteArrayOutputStream(65536)
         private val jpegWriter = ImageIO.getImageWritersByFormatName("jpeg").next()
         private val jpegParams =
             jpegWriter.defaultWriteParam.apply {
@@ -289,6 +403,7 @@ class KcefWebView {
         ) {
             if (width <= 0 || height <= 0) return
             synchronized(lock) {
+                if (disposed) return
                 if (pixels.size != width * height) {
                     pixels = IntArray(width * height)
                 }
@@ -302,42 +417,67 @@ class KcefWebView {
 
         // Paints that arrive while a frame is being encoded or sent are coalesced, only the latest one is sent
         fun sendFrame() {
-            val frame =
-                synchronized(lock) {
-                    if (!hasNewPixels) return
-                    if (!WebView.canSendFrame) {
-                        // the client hasn't received the previous frames yet, retry with the newest pixels later
-                        frameRequests.trySend(Unit)
-                        return
+            val bytes =
+                synchronized(encodeLock) {
+                    val frame =
+                        synchronized(lock) {
+                            if (disposed || !hasNewPixels) return
+                            if (!WebView.canSendFrame) {
+                                // the client hasn't received the previous frames yet, retry with the newest pixels later
+                                frameRequests.trySend(Unit)
+                                return
+                            }
+                            hasNewPixels = false
+                            val current =
+                                image?.takeIf { it.width == pixelsWidth && it.height == pixelsHeight }
+                                    ?: BufferedImage(pixelsWidth, pixelsHeight, BufferedImage.TYPE_INT_RGB).also { image = it }
+                            pixels.copyInto((current.raster.dataBuffer as DataBufferInt).data)
+                            current
+                        }
+
+                    // JPEG has no transparency: blend transparent areas onto white, like a browser shows a page without background.
+                    // CEF's pixels are premultiplied, so blending onto white is color + (255 - alpha).
+                    val data = (frame.raster.dataBuffer as DataBufferInt).data
+                    for (i in data.indices) {
+                        val pixel = data[i]
+                        val inverseAlpha = 255 - (pixel ushr 24)
+                        if (inverseAlpha != 0) {
+                            val red = ((pixel shr 16) and 0xFF) + inverseAlpha
+                            val green = ((pixel shr 8) and 0xFF) + inverseAlpha
+                            val blue = (pixel and 0xFF) + inverseAlpha
+                            data[i] = (red shl 16) or (green shl 8) or blue
+                        }
                     }
+
+                    encodeBuffer.reset()
+                    MemoryCacheImageOutputStream(encodeBuffer).use {
+                        jpegWriter.output = it
+                        try {
+                            jpegWriter.write(null, IIOImage(frame, null, null), jpegParams)
+                        } finally {
+                            jpegWriter.output = null
+                        }
+                    }
+                    encodeBuffer.toByteArray()
+                }
+            WebView.sendFrame(bytes, this@KcefWebView)
+        }
+
+        fun dispose() {
+            synchronized(encodeLock) {
+                synchronized(lock) {
+                    if (disposed) return
+                    disposed = true
                     hasNewPixels = false
-                    val current =
-                        image?.takeIf { it.width == pixelsWidth && it.height == pixelsHeight }
-                            ?: BufferedImage(pixelsWidth, pixelsHeight, BufferedImage.TYPE_INT_RGB).also { image = it }
-                    pixels.copyInto((current.raster.dataBuffer as DataBufferInt).data)
-                    current
+                    pixels = IntArray(0)
+                    pixelsWidth = 0
+                    pixelsHeight = 0
+                    image = null
                 }
-
-            // JPEG has no transparency: blend transparent areas onto white, like a browser shows a page without background.
-            // CEF's pixels are premultiplied, so blending onto white is color + (255 - alpha).
-            val data = (frame.raster.dataBuffer as DataBufferInt).data
-            for (i in data.indices) {
-                val pixel = data[i]
-                val inverseAlpha = 255 - (pixel ushr 24)
-                if (inverseAlpha != 0) {
-                    val red = ((pixel shr 16) and 0xFF) + inverseAlpha
-                    val green = ((pixel shr 8) and 0xFF) + inverseAlpha
-                    val blue = (pixel and 0xFF) + inverseAlpha
-                    data[i] = (red shl 16) or (green shl 8) or blue
-                }
+                encodeBuffer.reset()
+                jpegWriter.output = null
+                jpegWriter.dispose()
             }
-
-            val stream = ByteArrayOutputStream()
-            MemoryCacheImageOutputStream(stream).use {
-                jpegWriter.output = it
-                jpegWriter.write(null, IIOImage(frame, null, null), jpegParams)
-            }
-            WebView.sendFrame(stream.toByteArray(), this@KcefWebView)
         }
     }
 
@@ -348,6 +488,7 @@ class KcefWebView {
                     addLifeSpanHandler(LifeSpanHandler())
                     addDisplayHandler(DisplayHandler())
                     addLoadHandler(LoadHandler())
+                    addRequestHandler(RequestHandler())
                 }
             }
 
@@ -398,13 +539,20 @@ class KcefWebView {
     }
 
     fun destroy() {
+        adBlockCheckJob?.cancel()
+        adBlockCheckJob = null
+        cosmeticRetryJob?.cancel()
+        cosmeticRetryJob = null
+        sessionDisabledHosts.clear()
         frameScope.coroutineContext.cancelChildren()
         flush(wait = true)
+        renderHandler.dispose()
         browser.dispose()
         kcefClient.dispose()
     }
 
     fun loadUrl(url: String) {
+        updateCurrentPage(url, forceReset = true)
         val shouldLoadNow =
             synchronized(initLock) {
                 if (initialized) {
@@ -417,6 +565,165 @@ class KcefWebView {
         if (shouldLoadNow) {
             browser.loadURL(url)
         }
+    }
+
+    private fun isAdBlockEnabled(host: String): Boolean =
+        host.isNotEmpty() && host !in sessionDisabledHosts && !WebViewAdBlocker.isPermanentlyDisabled(host)
+
+    private fun notifyAdBlockState() {
+        val host = currentHost
+        val permanentDisabled = host.isNotEmpty() && WebViewAdBlocker.isPermanentlyDisabled(host)
+        val enabled = host.isNotEmpty() && host !in sessionDisabledHosts && !permanentDisabled
+        WebView.notifyAllClients(
+            Json.encodeToString<Event>(
+                AdBlockStateEvent(
+                    host = host,
+                    enabled = enabled,
+                    permanentDisabled = permanentDisabled,
+                    blockedCount = blockedCount.get(),
+                    antiAdblockDetected = antiAdblockDetected,
+                ),
+            ),
+        )
+    }
+
+    private fun updateCurrentPage(
+        url: String,
+        forceReset: Boolean,
+    ) {
+        if (url.isBlank() || url == "about:blank") return
+        val prevUrl = currentUrl
+        val prevHost = currentHost
+        val nextHost = WebViewAdBlocker.normalizeHost(url)
+        currentUrl = url
+
+        if (forceReset || nextHost != prevHost) {
+            currentHost = nextHost
+            blockedCount.set(0)
+            antiAdblockDetected = false
+            adBlockCheckJob?.cancel()
+            adBlockCheckJob = null
+            cosmeticRetryJob?.cancel()
+            cosmeticRetryJob = null
+            notifyAdBlockState()
+        } else if (prevUrl != url && antiAdblockDetected) {
+            antiAdblockDetected = false
+            adBlockCheckJob?.cancel()
+            adBlockCheckJob = null
+            cosmeticRetryJob?.cancel()
+            cosmeticRetryJob = null
+            notifyAdBlockState()
+        }
+    }
+
+    private fun injectCosmeticCss() {
+        val cssJson = JsonPrimitive(WebViewAdBlocker.COSMETIC_HIDE_CSS).toString()
+        val script =
+            """
+            (function(){
+              var t = (document.title || '').toLowerCase();
+              if (!document.head || t.indexOf('just a moment') >= 0 || t.indexOf('attention required') >= 0 || t.indexOf('bir dakika') >= 0) return;
+              if (!document.getElementById('bs-adblock-style')) {
+                var s = document.createElement('style');
+                s.id = 'bs-adblock-style';
+                s.textContent = $cssJson;
+                document.head.appendChild(s);
+              }
+              var adRe = /\b(?:undress|faceswap|stripchat|chaturbate|bongacams|crakrevenue|exoclick|juicyads|magsrv|realsrv|tsyndicate|strpst|rmhfrtnd|bngpt|jerkmate|1xbet|mostbet|pin-up)\b/i;
+              var links = document.querySelectorAll('a[target="_blank"]:not([data-bs-hidden])');
+              for (var i = 0; i < links.length; i++) {
+                var a = links[i];
+                var img = a.querySelector('img');
+                var hay = (a.getAttribute('href') || '') + ' ' + (a.innerText || '') + ' ' + (img ? ((img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '')) : '');
+                if (!adRe.test(hay)) continue;
+                a.setAttribute('data-bs-hidden', '1');
+                a.style.setProperty('display', 'none', 'important');
+                var p = a.parentElement;
+                if (p && p !== document.body && p !== document.documentElement && p.querySelectorAll('a').length === 1 && (p.innerText || '').trim().length < 180) {
+                  p.style.setProperty('display', 'none', 'important');
+                }
+              }
+            })();
+            """.trimIndent()
+        browser.evaluateJavaScript(script) {}
+    }
+
+    private fun scheduleCosmeticRetry() {
+        val hostSnapshot = currentHost
+        if (!isAdBlockEnabled(hostSnapshot)) return
+        cosmeticRetryJob?.cancel()
+        cosmeticRetryJob =
+            frameScope.launch {
+                delay(900L)
+                if (currentHost == hostSnapshot &&
+                    isAdBlockEnabled(hostSnapshot) &&
+                    !WebViewAdBlocker.isChallengeUrl(currentUrl)
+                ) {
+                    injectCosmeticCss()
+                }
+            }
+    }
+
+    private suspend fun readVisiblePageText(): String? {
+        val deferred = CompletableDeferred<String?>()
+        browser.evaluateJavaScriptDecoded(
+            "(document.body && document.body.innerText ? document.body.innerText.slice(0, 6000) : '')",
+        ) { result ->
+            deferred.complete(result)
+        }
+        return withTimeoutOrNull(2000L) { deferred.await() }
+    }
+
+    private fun scheduleAntiAdblockCheck() {
+        val hostSnapshot = currentHost
+        if (!isAdBlockEnabled(hostSnapshot)) return
+        adBlockCheckJob?.cancel()
+        adBlockCheckJob =
+            frameScope.launch {
+                for (waitMs in longArrayOf(350L, 1200L)) {
+                    delay(waitMs)
+                    if (antiAdblockDetected || currentHost != hostSnapshot || !isAdBlockEnabled(hostSnapshot)) {
+                        return@launch
+                    }
+                    if (blockedCount.get() <= 0) {
+                        continue
+                    }
+                    val text = readVisiblePageText() ?: continue
+                    if (currentHost == hostSnapshot &&
+                        isAdBlockEnabled(hostSnapshot) &&
+                        WebViewAdBlocker.detectAntiAdblockNotice(text)
+                    ) {
+                        antiAdblockDetected = true
+                        notifyAdBlockState()
+                        return@launch
+                    }
+                }
+            }
+    }
+
+    fun setAdBlockForCurrentHost(
+        enabled: Boolean,
+        permanent: Boolean,
+    ) {
+        val host = currentHost
+        if (host.isEmpty()) return
+        if (enabled) {
+            sessionDisabledHosts.remove(host)
+            WebViewAdBlocker.setPermanentlyDisabled(host, false)
+        } else if (permanent) {
+            sessionDisabledHosts.remove(host)
+            WebViewAdBlocker.setPermanentlyDisabled(host, true)
+        } else {
+            sessionDisabledHosts.add(host)
+        }
+        blockedCount.set(0)
+        antiAdblockDetected = false
+        adBlockCheckJob?.cancel()
+        adBlockCheckJob = null
+        cosmeticRetryJob?.cancel()
+        cosmeticRetryJob = null
+        notifyAdBlockState()
+        browser.reloadIgnoreCache()
     }
 
     fun resize(

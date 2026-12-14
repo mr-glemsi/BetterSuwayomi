@@ -11,6 +11,8 @@ import com.expediagroup.graphql.generator.annotations.GraphQLDeprecated
 import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import com.expediagroup.graphql.server.extensions.getValueFromDataLoader
 import graphql.schema.DataFetchingEnvironment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -51,13 +53,26 @@ import suwayomi.tachidesk.graphql.server.primitives.greaterNotUnique
 import suwayomi.tachidesk.graphql.server.primitives.lessNotUnique
 import suwayomi.tachidesk.graphql.types.MangaNodeList
 import suwayomi.tachidesk.graphql.types.MangaType
+import suwayomi.tachidesk.manga.impl.MangaRating
 import suwayomi.tachidesk.manga.model.table.CategoryMangaTable
 import suwayomi.tachidesk.manga.model.table.CategoryTable
 import suwayomi.tachidesk.manga.model.table.MangaStatus
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.MangaUserTable
 import suwayomi.tachidesk.manga.model.table.getWithUserData
+import suwayomi.tachidesk.server.JavalinSetup.future
 import java.util.concurrent.CompletableFuture
+
+data class MangaRatingType(
+    val provider: String,
+    val iconUrl: String,
+    val score: Double,
+    val maxScore: Int,
+    val displayScore: String,
+    val voteCount: Int? = null,
+    val url: String? = null,
+    val matchedTitle: String? = null,
+)
 
 class MangaQuery {
     @RequireAuth
@@ -65,6 +80,14 @@ class MangaQuery {
         dataFetchingEnvironment: DataFetchingEnvironment,
         id: Int,
     ): CompletableFuture<MangaType> = dataFetchingEnvironment.getValueFromDataLoader("MangaDataLoader", id)
+
+    @RequireAuth
+    fun mangaRating(mangaId: Int): CompletableFuture<MangaRatingType?> =
+        future {
+            withContext(Dispatchers.IO) {
+                MangaRating.getRating(mangaId)
+            }
+        }
 
     enum class MangaOrderBy(
         override val column: Column<*>,

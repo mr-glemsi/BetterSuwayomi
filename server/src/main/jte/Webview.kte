@@ -1,6 +1,7 @@
 @import suwayomi.tachidesk.i18n.MR
 
 @param locale: java.util.Locale
+!{val isTr = locale.language.equals("tr", ignoreCase = true)}
 
 <!DOCTYPE html>
 <html lang="en">
@@ -304,6 +305,170 @@
                 margin-bottom: 0px;
             }
         }
+        header button.adblock-btn {
+            all: unset;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 12px;
+            border-radius: 999px;
+            font-size: 0.85rem;
+            font-weight: 500;
+            line-height: 1.2;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            background: rgba(255, 255, 255, 0.08);
+            color: #fff;
+            white-space: nowrap;
+        }
+        header button.adblock-btn[disabled] {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+        header button.adblock-btn:not([disabled]) {
+            cursor: pointer;
+        }
+        header button.adblock-btn.is-enabled:not([disabled]) {
+            border-color: rgba(255, 109, 31, 0.65);
+            background: rgba(255, 109, 31, 0.18);
+        }
+        header button.adblock-btn.is-enabled:not([disabled]):hover {
+            background: rgba(255, 109, 31, 0.28);
+        }
+        header button.adblock-btn.is-disabled:not([disabled]) {
+            border-color: rgba(255, 193, 7, 0.55);
+            background: rgba(255, 193, 7, 0.14);
+            color: #ffe082;
+        }
+        header button.adblock-btn.is-disabled:not([disabled]):hover {
+            background: rgba(255, 193, 7, 0.24);
+        }
+        .adblock-banner {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            padding: 8px 32px;
+            background: #2b2118;
+            border-bottom: 1px solid rgba(255, 109, 31, 0.45);
+            color: #ffe8d6;
+            font-size: 0.9rem;
+        }
+        .adblock-banner.show {
+            display: flex;
+        }
+        .adblock-banner__actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .adblock-banner__disable {
+            border: none;
+            border-radius: 6px;
+            padding: 6px 12px;
+            background: #ff6d1f;
+            color: #fff;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .adblock-banner__disable:hover {
+            background: #e55e16;
+        }
+        .adblock-banner__close {
+            border: none;
+            background: transparent;
+            color: #ffe8d6;
+            font-size: 1.2rem;
+            line-height: 1;
+            padding: 4px 6px;
+            cursor: pointer;
+        }
+        .adblockdialog {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 20;
+            padding: 24px;
+            align-items: center;
+            justify-content: center;
+        }
+        .adblockdialog.show {
+            display: flex;
+        }
+        .adblockdialog::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.62);
+        }
+        .adblockdialog__inner {
+            position: relative;
+            z-index: 1;
+            width: 100%;
+            max-width: 460px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgb(28, 32, 46);
+            color: #f4f5f8;
+            padding: 18px 20px;
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+        }
+        .adblockdialog__inner h2 {
+            margin: 0 0 8px 0;
+            font-size: 1.1rem;
+        }
+        .adblockdialog__inner p {
+            margin: 0 0 12px 0;
+            line-height: 1.45;
+            color: #d6dae6;
+            font-size: 0.95rem;
+        }
+        .adblockdialog__host {
+            display: inline-block;
+            padding: 3px 8px;
+            margin-bottom: 14px;
+            border-radius: 6px;
+            background: rgba(255, 109, 31, 0.16);
+            color: #ff9d66;
+            font-family: monospace;
+            font-size: 0.9rem;
+        }
+        .adblockdialog__actions {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 8px;
+        }
+        .adblockdialog__actions button {
+            border-radius: 6px;
+            padding: 8px 12px;
+            font-size: 0.88rem;
+            font-weight: 600;
+            cursor: pointer;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            background: rgba(255, 255, 255, 0.06);
+            color: #f4f5f8;
+        }
+        .adblockdialog__actions button:hover {
+            background: rgba(255, 255, 255, 0.14);
+        }
+        .adblockdialog__actions button.primary {
+            border-color: #ff6d1f;
+            background: #ff6d1f;
+            color: #fff;
+        }
+        .adblockdialog__actions button.primary:hover {
+            background: #e55e16;
+        }
+        .adblockdialog__actions button.secondary {
+            border-color: rgba(255, 193, 7, 0.55);
+            background: rgba(255, 193, 7, 0.14);
+            color: #ffe082;
+        }
+        .adblockdialog__actions button.secondary:hover {
+            background: rgba(255, 193, 7, 0.24);
+        }
     </style>
 </head>
 <body>
@@ -315,9 +480,20 @@
                 <button type="submit" id="goButton" disabled><span class="arrow-right"></span></button>
             </form>
             <label><input type="checkbox" id="reverseScroll" disabled/> ${MR.strings.webview_label_reversescroll.localized(locale)}</label>
+            <button type="button" id="adblockBtn" class="adblock-btn" disabled title="${if (isTr) "Bu sitede reklam engelleyiciyi yönet" else "Manage ad blocker for this site"}">
+                <span aria-hidden="true">&#x1F6E1;</span>
+                <span id="adblockBtnLabel">${if (isTr) "Reklam Engelleyici" else "AdBlock"}</span>
+            </button>
         </nav>
       <p><i>${MR.strings.webview_label_bindingshint.localized(locale)}</i></p>
     </header>
+    <div class="adblock-banner" id="adblockBanner" role="status">
+        <span>${if (isTr) "Bu site reklam engelleyici uyarısı gösteriyor." else "This site appears to detect the ad blocker."}</span>
+        <div class="adblock-banner__actions">
+            <button type="button" class="adblock-banner__disable" id="adblockBannerDisable">${if (isTr) "Bu sitede kapat" else "Disable on this site"}</button>
+            <button type="button" class="adblock-banner__close" id="adblockBannerClose" aria-label="${MR.strings.label_close.localized(locale)}">&times;</button>
+        </div>
+    </div>
     <main>
         <div class="message" id="message">${MR.strings.webview_label_init.localized(locale)}</div>
         <div class="status" id="status"></div>
@@ -356,6 +532,18 @@
             </form>
         </div>
     </div>
+    <div class="adblockdialog" id="adblockDialog" role="dialog" aria-modal="true">
+        <div class="adblockdialog__inner">
+            <h2>${if (isTr) "Reklam Engelleyiciyi Kapat" else "Disable Ad Blocker"}</h2>
+            <p>${if (isTr) "Bu site için reklam engelleyici kalıcı olarak kapatılsın mı?" else "Permanently disable the ad blocker for this site?"}</p>
+            <span class="adblockdialog__host" id="adblockDialogHost"></span>
+            <div class="adblockdialog__actions">
+                <button type="button" id="adblockCancel">${if (isTr) "İptal" else "Cancel"}</button>
+                <button type="button" class="secondary" id="adblockOnce">${if (isTr) "Hayır, sadece bu sefer" else "No, just this once"}</button>
+                <button type="button" class="primary" id="adblockPermanent">${if (isTr) "Evet, kalıcı kapat" else "Yes, permanently"}</button>
+            </div>
+        </div>
+    </div>
     <script>
         const messageDiv = document.getElementById('message');
         const statusDiv = document.getElementById('status');
@@ -373,6 +561,16 @@
         const urlInput = document.getElementById('url');
         const titleDiv = document.getElementById('title');
         const reverseToggle = document.getElementById('reverseScroll');
+        const adblockBtn = document.getElementById('adblockBtn');
+        const adblockBtnLabel = document.getElementById('adblockBtnLabel');
+        const adblockBanner = document.getElementById('adblockBanner');
+        const adblockBannerDisable = document.getElementById('adblockBannerDisable');
+        const adblockBannerClose = document.getElementById('adblockBannerClose');
+        const adblockDialog = document.getElementById('adblockDialog');
+        const adblockDialogHost = document.getElementById('adblockDialogHost');
+        const adblockCancel = document.getElementById('adblockCancel');
+        const adblockOnce = document.getElementById('adblockOnce');
+        const adblockPermanent = document.getElementById('adblockPermanent');
         const origTitle = document.title;
         const params = new URLSearchParams(window.location.search);
         const token = params.get('token');
@@ -568,6 +766,79 @@
                     window.localStorage.setItem('suwayomi_mouse_reverse_scroll', e.target.checked ? "true" : "false");
                 });
 
+                const adblockLabels = {
+                    prefix: "${if (isTr) "Reklam Engelleyici" else "AdBlock"}",
+                    on: "${if (isTr) "Açık" else "On"}",
+                    offOnce: "${if (isTr) "Kapalı (Bu sefer)" else "Off (Once)"}",
+                    offAlways: "${if (isTr) "Kapalı (Kalıcı)" else "Off (Always)"}",
+                };
+                let adBlockState = {
+                    host: '',
+                    enabled: true,
+                    permanentDisabled: false,
+                    blockedCount: 0,
+                    antiAdblockDetected: false,
+                };
+                let dismissedBannerHost = '';
+
+                const renderAdBlockUi = () => {
+                    const hasHost = !!adBlockState.host;
+                    adblockBtn.disabled = !hasHost;
+                    adblockBtn.classList.toggle('is-enabled', hasHost && adBlockState.enabled);
+                    adblockBtn.classList.toggle('is-disabled', hasHost && !adBlockState.enabled);
+                    if (!hasHost) {
+                        adblockBtnLabel.textContent = adblockLabels.prefix;
+                    } else if (adBlockState.enabled) {
+                        adblockBtnLabel.textContent = adblockLabels.prefix + ': ' + adblockLabels.on + ' (' + adBlockState.blockedCount + ')';
+                    } else {
+                        adblockBtnLabel.textContent = adblockLabels.prefix + ': ' + (adBlockState.permanentDisabled ? adblockLabels.offAlways : adblockLabels.offOnce);
+                    }
+                    adblockDialogHost.textContent = adBlockState.host || '';
+                    const shouldShowBanner = hasHost && adBlockState.enabled && adBlockState.antiAdblockDetected && dismissedBannerHost !== adBlockState.host;
+                    adblockBanner.classList.toggle('show', shouldShowBanner);
+                };
+
+                adblockBtn.addEventListener('click', () => {
+                    if (!adBlockState.host) return;
+                    if (adBlockState.enabled) {
+                        adblockDialogHost.textContent = adBlockState.host;
+                        adblockDialog.classList.add('show');
+                    } else {
+                        socket.send(JSON.stringify({ type: 'setAdBlock', enabled: true, permanent: true }));
+                    }
+                });
+
+                adblockBannerDisable.addEventListener('click', () => {
+                    if (!adBlockState.host) return;
+                    adblockDialogHost.textContent = adBlockState.host;
+                    adblockDialog.classList.add('show');
+                });
+
+                adblockBannerClose.addEventListener('click', () => {
+                    dismissedBannerHost = adBlockState.host;
+                    adblockBanner.classList.remove('show');
+                });
+
+                adblockCancel.addEventListener('click', () => {
+                    adblockDialog.classList.remove('show');
+                });
+
+                adblockOnce.addEventListener('click', () => {
+                    adblockDialog.classList.remove('show');
+                    socket.send(JSON.stringify({ type: 'setAdBlock', enabled: false, permanent: false }));
+                });
+
+                adblockPermanent.addEventListener('click', () => {
+                    adblockDialog.classList.remove('show');
+                    socket.send(JSON.stringify({ type: 'setAdBlock', enabled: false, permanent: true }));
+                });
+
+                adblockDialog.addEventListener('click', (e) => {
+                    if (e.target === adblockDialog) {
+                        adblockDialog.classList.remove('show');
+                    }
+                });
+
                 /// Server events
 
                 // decode one frame at a time; frames that arrive meanwhile replace each other, only the newest is drawn
@@ -637,6 +908,13 @@
                         case "copy":
                             copy(obj.content);
                             break;
+                        case "adBlockState": {
+                            if (obj.host !== adBlockState.host || !obj.antiAdblockDetected || !obj.enabled) {
+                                dismissedBannerHost = '';
+                            }
+                            adBlockState = obj;
+                            renderAdBlockUi();
+                        } break;
                         default:
                             console.warn("Unknown event", obj.type)
                             break;

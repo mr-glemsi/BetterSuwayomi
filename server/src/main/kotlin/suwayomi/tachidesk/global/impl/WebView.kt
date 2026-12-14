@@ -152,6 +152,13 @@ object WebView : Websocket<String>() {
     @SerialName("frameReceived")
     class JsFrameReceivedMessage : TypeObject()
 
+    @Serializable
+    @SerialName("setAdBlock")
+    data class JsSetAdBlockMessage(
+        val enabled: Boolean,
+        val permanent: Boolean = false,
+    ) : TypeObject()
+
     override fun handleRequest(ctx: WsMessageContext) {
         val dr = driver ?: return
         try {
@@ -186,6 +193,10 @@ object WebView : Websocket<String>() {
 
                 is JsFrameReceivedMessage -> {
                     unacknowledgedFrames.updateAndGet { maxOf(0, it - 1) }
+                }
+
+                is JsSetAdBlockMessage -> {
+                    dr.setAdBlockForCurrentHost(event.enabled, event.permanent)
                 }
             }
         } catch (e: Exception) {

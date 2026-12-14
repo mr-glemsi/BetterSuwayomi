@@ -162,6 +162,8 @@ internal class TrackerRefreshQueue(
 }
 
 internal object TrackerRefresh {
+    private val recordTrackerIds = ConcurrentHashMap<Int, Int>()
+
     val queue =
         TrackerRefreshQueue(
             ::records,
@@ -180,17 +182,31 @@ internal object TrackerRefresh {
 
     internal fun records(userId: Int) =
         transaction {
-            libraryRecords(userId).orderBy(TrackRecordTable.id).map { it[TrackRecordTable.id].value }
+            TrackRecordTable
+                .select(TrackRecordTable.id, TrackRecordTable.trackerId)
+                .where {
+                    (TrackRecordTable.user eq userId) and
+                        (TrackRecordTable.mangaId inSubQuery
+                            MangaUserTable.select(MangaUserTable.manga).where {
+                                (MangaUserTable.user eq userId) and (MangaUserTable.inLibrary eq true)
+                            })
+                }.orderBy(TrackRecordTable.id)
+                .map {
+                    val id = it[TrackRecordTable.id].value
+                    recordTrackerIds[id] = it[TrackRecordTable.trackerId]
+                    id
+                }
         }
 
     internal fun trackerIdOf(recordId: Int): Int? =
-        transaction {
-            TrackRecordTable
-                .select(TrackRecordTable.trackerId)
-                .where { TrackRecordTable.id eq recordId }
-                .singleOrNull()
-                ?.get(TrackRecordTable.trackerId)
-        }
+        recordTrackerIds[recordId]
+            ?: transaction {
+                TrackRecordTable
+                    .select(TrackRecordTable.trackerId)
+                    .where { TrackRecordTable.id eq recordId }
+                    .singleOrNull()
+                    ?.get(TrackRecordTable.trackerId)
+            }?.also { recordTrackerIds[recordId] = it }
 
     private suspend fun loadRemote(userId: Int, track: RemoteTrack): RemoteTrack? {
         val service = TrackerManager.getTracker(track.tracker_id) ?: return null

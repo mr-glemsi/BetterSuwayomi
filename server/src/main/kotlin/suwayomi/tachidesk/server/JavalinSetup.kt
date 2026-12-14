@@ -8,6 +8,7 @@ package suwayomi.tachidesk.server
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
 import gg.jte.ContentType
 import gg.jte.TemplateEngine
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -351,6 +352,11 @@ object JavalinSetup {
             ctx.status(404)
         }
         exception(IOException::class.java) { e, ctx ->
+            if (e is CloudflareChallengeException || e.cause is CloudflareChallengeException) {
+                logger.warn { "Cloudflare challenge while handling ${ctx.path()}: ${e.message}" }
+                ctx.sourceFailed(e.message)
+                return@exception
+            }
             if (e.isHostUnreachable()) {
                 // A source host being down isn't a server fault
                 logger.warn { "Source host unreachable while handling ${ctx.path()}: ${e.message}" }
