@@ -10,7 +10,7 @@
 - **Unified Discover Page & Smarter Search** — Single **Discover** feed with cross-source filters, grouped multi-source title picker, and improved **Global Search** matching.
 - **Built-In Cloudflare & WebView Improvements** — Dedicated **Cloudflare** scan & verification page, automatic same-domain multi-language grouping (`TR, EN, +8`), Client Hints + per-domain User-Agent pinning, built-in **WebView Ad/Popup/Alert Blocker** with per-site toggles, and WebView WebSocket auto-reconnect.
 - **Extensions Made Easier** — Pin **favorite extensions**, export/restore extension lists as **JSON**, and one-click **Install missing extensions from library**.
-- **Better Tracking & Community Ratings** — Combined library & tracker refresh dialog, opt-in setting to mark local chapters read up to tracker progress, and **Community Manga Ratings** (AniList / MyAnimeList) without requiring a linked tracker.
+- **Better Tracking & Community Ratings** — Combined library & tracker refresh dialog, opt-in setting to mark local chapters read up to tracker progress, and **Community Manga Ratings** (AniList / MyAnimeList / MangaUpdates) without requiring a linked tracker.
 - **Reading, Themes & Localization** — Exact vertical scroll position resume for Webtoon/long-strip chapters, dash-separated subchapter parsing (`14-2` → `14.2`), **Clear History** without losing read status, estimated next-chapter indicator, **Ember Orange** theme, recalibrated contrast across all 14 themes, and full **Turkish** localization.
 - **Performance & Reliability** — Foreground user requests (reading, browsing, search) take priority over background updates/downloads on the same source, faster H2 category counts, and safe truncation of oversized backup metadata.
 
@@ -18,9 +18,9 @@
 
 Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)**:
 
-- **`BetterSuwayomi-v1.0.2-win-x64.msi`** — Windows installer.
-- **`BetterSuwayomi-v1.0.2-win-x64.zip`** — Windows portable archive (requires Java 21+).
-- **`BetterSuwayomi-Server-v1.0.2.jar`** — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.2.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** (`server.webUIFlavor = CUSTOM`).
+- **`BetterSuwayomi-v1.0.3-win-x64.msi`** — Windows installer.
+- **`BetterSuwayomi-v1.0.3-win-x64.zip`** — Windows portable archive (requires Java 21+).
+- **`BetterSuwayomi-Server-v1.0.3.jar`** — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.2.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** (`server.webUIFlavor = CUSTOM`).
 
 ---
 
