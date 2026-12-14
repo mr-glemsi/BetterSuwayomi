@@ -10,13 +10,14 @@ package suwayomi.tachidesk.manga.model.table
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.dao.id.IntIdTable
 import suwayomi.tachidesk.global.model.table.UserAccountTable
+import suwayomi.tachidesk.manga.model.table.columns.truncatingVarchar
 
 /**
  * Metadata storage for clients, about Source with id == [ref].
  */
 object SourceMetaTable : IntIdTable() {
     val key = varchar("meta_key", 256)
-    val value = varchar("value", 4096)
+    val value = truncatingVarchar("value", 4096)
     val ref = long("source_ref")
     val user = reference("user_id", UserAccountTable, ReferenceOption.CASCADE)
 

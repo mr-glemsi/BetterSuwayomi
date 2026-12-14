@@ -110,29 +110,35 @@ class MangaCountForCategoryDataLoader : KotlinDataLoader<Int, Int> {
                 transaction {
                     addLogger(Slf4jSqlDebugLogger)
                     val defaultCategoryId = Category.getDefaultCategoryId(userId)!!
-                    val count = MangaTable.id.count()
-                    val countByRef =
+                    val defaultCountById =
                         if (ids.contains(defaultCategoryId)) {
-                            MangaTable
-                                .getWithUserData(userId)
-                                .leftJoin(
-                                    CategoryMangaTable,
-                                    onColumn = { MangaTable.id },
-                                    otherColumn = { CategoryMangaTable.manga },
-                                    additionalConstraint = { CategoryMangaTable.user eq userId },
-                                ).select(count)
-                                .where { MangaUserTable.inLibrary eq true }
-                                .andWhere { CategoryMangaTable.manga.isNull() }
-                                .let { mapOf(defaultCategoryId to it.single()[count].toInt()) }
+                            val libraryMangaIds =
+                                MangaUserTable
+                                    .select(MangaUserTable.manga)
+                                    .where { (MangaUserTable.user eq userId) and (MangaUserTable.inLibrary eq true) }
+                                    .mapTo(HashSet()) { it[MangaUserTable.manga].value }
+                            val categorizedMangaIds =
+                                CategoryMangaTable
+                                    .select(CategoryMangaTable.manga)
+                                    .where { CategoryMangaTable.user eq userId }
+                                    .mapTo(HashSet()) { it[CategoryMangaTable.manga].value }
+                            mapOf(defaultCategoryId to libraryMangaIds.count { it !in categorizedMangaIds })
                         } else {
                             emptyMap()
-                        } +
+                        }
+                    val nonDefaultIds = ids.filter { it != defaultCategoryId }
+                    val count = CategoryMangaTable.manga.count()
+                    val categoryCounts =
+                        if (nonDefaultIds.isNotEmpty()) {
                             CategoryMangaTable
-                                .innerJoin(MangaTable.getWithUserData(userId))
                                 .select(CategoryMangaTable.category, count)
-                                .where { CategoryMangaTable.category inIds ids and (CategoryMangaTable.user eq userId) }
+                                .where { (CategoryMangaTable.category inIds nonDefaultIds) and (CategoryMangaTable.user eq userId) }
                                 .groupBy(CategoryMangaTable.category)
                                 .associate { it[CategoryMangaTable.category].value to it[count].toInt() }
+                        } else {
+                            emptyMap()
+                        }
+                    val countByRef = defaultCountById + categoryCounts
 
                     ids.map { countByRef[it] ?: 0 }
                 }

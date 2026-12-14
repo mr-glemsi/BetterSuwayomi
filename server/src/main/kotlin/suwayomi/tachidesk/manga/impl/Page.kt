@@ -22,6 +22,8 @@ import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.graphql.types.DownloadConversion
 import suwayomi.tachidesk.manga.impl.util.getChapterCachePath
 import suwayomi.tachidesk.manga.impl.util.source.GetSource.getSourceOrNull
+import suwayomi.tachidesk.manga.impl.util.source.SourceGate
+import org.jetbrains.exposed.v1.jdbc.select
 import suwayomi.tachidesk.manga.impl.util.storage.ImageResponse.getImageResponse
 import suwayomi.tachidesk.manga.impl.util.storage.ImageUtil
 import suwayomi.tachidesk.manga.model.table.ChapterTable
@@ -149,12 +151,33 @@ object Page {
         index: Int,
         format: String? = null,
     ): Pair<InputStream, String> {
-        val (inputStream, mime) =
-            getPageImage(
-                mangaId = mangaId,
-                chapterIndex = chapterIndex,
-                index = index,
-            )
+        val sourceId =
+            transaction {
+                MangaTable
+                    .select(MangaTable.sourceReference)
+                    .where { MangaTable.id eq mangaId }
+                    .firstOrNull()
+                    ?.get(MangaTable.sourceReference)
+            }?.takeIf { it != LocalSource.ID }
+
+        suspend fun fetchPage(): Pair<InputStream, String> =
+            if (sourceId != null) {
+                SourceGate.withForeground(sourceId) {
+                    getPageImage(
+                        mangaId = mangaId,
+                        chapterIndex = chapterIndex,
+                        index = index,
+                    )
+                }
+            } else {
+                getPageImage(
+                    mangaId = mangaId,
+                    chapterIndex = chapterIndex,
+                    index = index,
+                )
+            }
+
+        val (inputStream, mime) = fetchPage()
         val conversions = userConfig.serveConversions.value(userId)
         val defaultConversion = conversions["default"]
         val formatConversion = format?.let { DownloadConversion(target = it) }
@@ -175,7 +198,7 @@ object Page {
                 logger.error(e) { "Error while post-processing image" }
                 // re-open cached image in case of an error, since conversion likely (partially) consumed the input stream
                 // so it's likely not possible to serve it
-                getPageImage(mangaId = mangaId, chapterIndex = chapterIndex, index = index)
+                fetchPage()
             }
         return converted?.also { inputStream.close() } ?: (inputStream to mime)
     }

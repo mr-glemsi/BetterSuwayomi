@@ -29,6 +29,26 @@ object ChapterRecognition {
      */
     private val unwantedWhiteSpace = Regex("""\s(?=extra|special|omake)""")
 
+    private val isoDatePattern = Regex("""\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}-\d{1,2}-\d{2,4}\b""")
+
+    private fun withDashDecimal(
+        mangaTitle: String,
+        chapterName: String,
+        chapterNumber: Double,
+    ): Double {
+        if (chapterNumber < 0.0 || chapterNumber % 1.0 != 0.0) {
+            return chapterNumber
+        }
+        val cleaned =
+            chapterName
+                .replace(mangaTitle, "", ignoreCase = true)
+                .replace(isoDatePattern, " ")
+        val whole = chapterNumber.toInt()
+        val match = Regex("""(?<!\d-)(?<!\d)$whole-(\d{1,2})(?!-\d)(?!\d)""").find(cleaned)
+            ?: return chapterNumber
+        return "$whole.${match.groupValues[1]}".toDoubleOrNull() ?: chapterNumber
+    }
+
     fun parseChapterNumber(
         mangaTitle: String,
         chapterName: String,
@@ -36,7 +56,7 @@ object ChapterRecognition {
     ): Double {
         // If chapter number is known return.
         if (chapterNumber != null && (chapterNumber == -2.0 || chapterNumber > -1.0)) {
-            return chapterNumber
+            return withDashDecimal(mangaTitle, chapterName, chapterNumber)
         }
 
         // Get chapter title with lower case

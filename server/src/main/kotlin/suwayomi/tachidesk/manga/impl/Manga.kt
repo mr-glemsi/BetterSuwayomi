@@ -47,6 +47,7 @@ import suwayomi.tachidesk.manga.impl.util.network.await
 import suwayomi.tachidesk.manga.impl.util.network.isHostUnreachable
 import suwayomi.tachidesk.manga.impl.util.source.GetSource.getSourceOrNull
 import suwayomi.tachidesk.manga.impl.util.source.GetSource.getSourceOrStub
+import suwayomi.tachidesk.manga.impl.util.source.SourceGate
 import suwayomi.tachidesk.manga.impl.util.source.StubSource
 import suwayomi.tachidesk.manga.impl.util.storage.ImageResponse.clearCachedImage
 import suwayomi.tachidesk.manga.impl.util.storage.ImageResponse.getImageResponse
@@ -148,12 +149,14 @@ object Manga {
                 transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first() }
             val source = getSourceOrNull(mangaEntry[MangaTable.sourceReference]) ?: return null
             val sManga =
-                fetchMangaAndChapters(
-                    mangaEntry,
-                    source,
-                    fetchDetails = true,
-                    fetchChapters = false,
-                ).manga
+                SourceGate.withForeground(source.id) {
+                    fetchMangaAndChapters(
+                        mangaEntry,
+                        source,
+                        fetchDetails = true,
+                        fetchChapters = false,
+                    ).manga
+                }
 
             updateMangaDatabase(mangaEntry, source, sManga)
         }

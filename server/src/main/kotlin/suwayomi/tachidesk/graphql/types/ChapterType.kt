@@ -43,6 +43,8 @@ class ChapterType(
     val isBookmarked: Boolean,
     @GraphQLDeprecated("Use user.lastPageRead instead")
     val lastPageRead: Int,
+    @GraphQLDeprecated("Use user.lastPageOffset instead")
+    val lastPageOffset: Double,
     @GraphQLDeprecated("Use user.lastReadAt instead")
     val lastReadAt: Long,
     @GraphQLDeprecated("Use user.isDownloaded instead")
@@ -77,6 +79,7 @@ class ChapterType(
         row.getOrNull(ChapterUserTable.isRead) ?: false,
         row.getOrNull(ChapterUserTable.isBookmarked) ?: false,
         row.getOrNull(ChapterUserTable.lastPageRead) ?: 0,
+        row.getOrNull(ChapterUserTable.lastPageOffset) ?: 0.0,
         row.getOrNull(ChapterUserTable.lastReadAt) ?: 0,
         row.getOrNull(ChapterUserTable.isDownloaded) ?: false,
     )
@@ -93,6 +96,7 @@ class ChapterType(
             isRead = isRead,
             isBookmarked = isBookmarked,
             lastPageRead = lastPageRead,
+            lastPageOffset = lastPageOffset,
             lastReadAt = lastReadAt,
             isDownloaded = isDownloaded,
         )

@@ -4,24 +4,44 @@ package suwayomi.tachidesk.graphql.mutations
 
 import com.expediagroup.graphql.generator.annotations.GraphQLDeprecated
 import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
+import eu.kanade.tachiyomi.source.local.LocalSource
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.javalin.http.UploadedFile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.server.TemporaryFileStorage
 import suwayomi.tachidesk.graphql.types.BackupRestoreStatus
+import suwayomi.tachidesk.graphql.types.ExtensionType
 import suwayomi.tachidesk.graphql.types.PartialBackupFlags
 import suwayomi.tachidesk.graphql.types.toStatus
 import suwayomi.tachidesk.manga.impl.backup.BackupFlags
 import suwayomi.tachidesk.manga.impl.backup.proto.ProtoBackupExport
 import suwayomi.tachidesk.manga.impl.backup.proto.ProtoBackupImport
 import suwayomi.tachidesk.manga.impl.backup.proto.models.Backup
+import suwayomi.tachidesk.manga.impl.extension.Extension
+import suwayomi.tachidesk.manga.impl.extension.ExtensionStoreService
+import suwayomi.tachidesk.manga.impl.extension.ExtensionsList
+import suwayomi.tachidesk.manga.model.table.ExtensionTable
+import suwayomi.tachidesk.manga.model.table.MangaTable
+import suwayomi.tachidesk.manga.model.table.MangaUserTable
+import suwayomi.tachidesk.manga.model.table.SourceTable
+import suwayomi.tachidesk.manga.model.table.getWithUserData
 import suwayomi.tachidesk.server.JavalinSetup.future
+import suwayomi.tachidesk.server.user.ForbiddenException
 import suwayomi.tachidesk.server.user.UserPermission
 import suwayomi.tachidesk.server.user.hasPermission
 import java.util.concurrent.CompletableFuture
 import kotlin.time.Duration.Companion.seconds
+
+private val logger = KotlinLogging.logger {}
 
 class BackupMutation {
     data class RestoreBackupInput(
@@ -132,5 +152,126 @@ class BackupMutation {
             clientMutationId = input?.clientMutationId,
             url = "/api/graphql/files/backup/$token",
         )
+    }
+
+    data class MissingLibrarySource(
+        val id: Long,
+        val name: String,
+    )
+
+    data class InstallMissingExtensionsFromLibraryInput(
+        val clientMutationId: String? = null,
+    )
+
+    data class InstallMissingExtensionsFromLibraryPayload(
+        val clientMutationId: String?,
+        val requestedSources: List<MissingLibrarySource>,
+        val unmatchedSources: List<MissingLibrarySource>,
+        val installedExtensions: List<ExtensionType>,
+        val matchedExtensionPkgNames: List<String>,
+    )
+
+    @RequireAuth
+    fun installMissingExtensionsFromLibrary(
+        @GraphQLIgnore
+        userId: Int,
+        @GraphQLIgnore
+        permissions: List<UserPermission>,
+        input: InstallMissingExtensionsFromLibraryInput? = null,
+    ): CompletableFuture<InstallMissingExtensionsFromLibraryPayload> {
+        if (!permissions.hasPermission(UserPermission.INSTALL_EXTENSIONS)) {
+            throw ForbiddenException()
+        }
+
+        val clientMutationId = input?.clientMutationId
+
+        return future {
+            val missingSources =
+                transaction {
+                    val installedSourceIds =
+                        SourceTable
+                            .select(SourceTable.id)
+                            .mapTo(HashSet()) { it[SourceTable.id].value }
+
+                    MangaTable
+                        .getWithUserData(userId)
+                        .select(MangaTable.sourceReference)
+                        .where { MangaUserTable.inLibrary eq true }
+                        .withDistinct()
+                        .map { it[MangaTable.sourceReference] }
+                        .filter { it !in installedSourceIds && it != LocalSource.ID }
+                        .map { MissingLibrarySource(it, it.toString()) }
+                }
+
+            if (missingSources.isEmpty()) {
+                return@future InstallMissingExtensionsFromLibraryPayload(
+                    clientMutationId = clientMutationId,
+                    requestedSources = emptyList(),
+                    unmatchedSources = emptyList(),
+                    installedExtensions = emptyList(),
+                    matchedExtensionPkgNames = emptyList(),
+                )
+            }
+
+            ExtensionsList.fetchExtensions()
+
+            val missingSourceIds = missingSources.mapTo(HashSet()) { it.id }
+            val onlineExtensions =
+                ExtensionStoreService.getAndRefresh().flatMap { store ->
+                    runCatching { ExtensionStoreService.getExtensions(store) }
+                        .onFailure { logger.warn(it) { "Failed to fetch extensions for store: ${store.indexUrl}" } }
+                        .getOrDefault(emptyList())
+                }
+
+            val matchedByPkgName =
+                onlineExtensions
+                    .asSequence()
+                    .filter { onlineExtension ->
+                        onlineExtension.sources.any { source -> source.id in missingSourceIds }
+                    }.groupBy { it.pkgName }
+                    .mapValues { (_, extensionsForPkg) ->
+                        extensionsForPkg.maxBy { it.versionCode }
+                    }
+
+            val matchedPkgNames = matchedByPkgName.keys.sorted()
+            matchedPkgNames.forEach { pkgName ->
+                runCatching {
+                    Extension.installExtension(pkgName)
+                }.onFailure {
+                    logger.warn(it) { "Failed to install missing extension $pkgName from library" }
+                }
+            }
+
+            val installedExtensions =
+                if (matchedPkgNames.isEmpty()) {
+                    emptyList()
+                } else {
+                    transaction {
+                        ExtensionTable
+                            .selectAll()
+                            .where {
+                                (ExtensionTable.pkgName inList matchedPkgNames) and
+                                    (ExtensionTable.isInstalled eq true)
+                            }.map { ExtensionType(it) }
+                    }
+                }
+
+            val installedPkgNames = installedExtensions.mapTo(HashSet()) { it.pkgName }
+            val matchedSourceIds =
+                installedPkgNames
+                    .asSequence()
+                    .flatMap { pkgName -> matchedByPkgName[pkgName]?.sources.orEmpty().asSequence() }
+                    .mapTo(HashSet()) { it.id }
+
+            val unmatchedSources = missingSources.filterNot { it.id in matchedSourceIds }
+
+            InstallMissingExtensionsFromLibraryPayload(
+                clientMutationId = clientMutationId,
+                requestedSources = missingSources,
+                unmatchedSources = unmatchedSources,
+                installedExtensions = installedExtensions,
+                matchedExtensionPkgNames = matchedPkgNames,
+            )
+        }
     }
 }

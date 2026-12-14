@@ -652,7 +652,25 @@
                 const socketUrl = (window.location.origin + window.location.pathname).replace(/^http/,'ws');
                 // we pass the token as the subprotocol, which is widely considered the best solution to passing tokens
                 // browsers don't support setting custom headers for WebSockets...
-                const socket = await connectWs(socketUrl, token);
+                let socket = null;
+                let pageUnloading = false;
+                let reconnectTimer = null;
+                let reconnectAttempt = 0;
+                let reconnecting = false;
+
+                window.addEventListener('beforeunload', () => {
+                    pageUnloading = true;
+                    if (reconnectTimer !== null) {
+                        clearTimeout(reconnectTimer);
+                        reconnectTimer = null;
+                    }
+                });
+
+                const sendWs = (payload) => {
+                    if (socket && socket.readyState === WebSocket.OPEN) {
+                        socket.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
+                    }
+                };
 
                 urlInput.disabled = false;
                 goButton.disabled = false;
@@ -671,18 +689,18 @@
                 });
 
                 contextMenuCopy.addEventListener('click', () => {
-                    socket.send(JSON.stringify({
+                    sendWs({
                         type: 'copy',
-                    }));
+                    });
                     contextMenuDiv.classList.remove('show');
                 });
 
                 contextMenuPaste.addEventListener('click', () => {
                     navigator.clipboard.readText().then(data => {
-                        socket.send(JSON.stringify({
+                        sendWs({
                             type: 'paste',
                             data: data,
-                        }));
+                        });
                     });
                     contextMenuDiv.classList.remove('show');
                 });
@@ -729,7 +747,7 @@
                     messageDiv.textContent = "${MR.strings.webview_label_loading.localized(locale)}";
                     messageDiv.classList.remove('error');
                     urlInput.value = u;
-                    socket.send(JSON.stringify({ type: 'loadUrl', url: u, width: frame.clientWidth, height: frame.clientHeight }));
+                    sendWs({ type: 'loadUrl', url: u, width: frame.clientWidth, height: frame.clientHeight });
                     ctx.clearRect(0, 0, frame.width, frame.height);
                 };
 
@@ -804,7 +822,7 @@
                         adblockDialogHost.textContent = adBlockState.host;
                         adblockDialog.classList.add('show');
                     } else {
-                        socket.send(JSON.stringify({ type: 'setAdBlock', enabled: true, permanent: true }));
+                        sendWs({ type: 'setAdBlock', enabled: true, permanent: true });
                     }
                 });
 
@@ -825,12 +843,12 @@
 
                 adblockOnce.addEventListener('click', () => {
                     adblockDialog.classList.remove('show');
-                    socket.send(JSON.stringify({ type: 'setAdBlock', enabled: false, permanent: false }));
+                    sendWs({ type: 'setAdBlock', enabled: false, permanent: false });
                 });
 
                 adblockPermanent.addEventListener('click', () => {
                     adblockDialog.classList.remove('show');
-                    socket.send(JSON.stringify({ type: 'setAdBlock', enabled: false, permanent: true }));
+                    sendWs({ type: 'setAdBlock', enabled: false, permanent: true });
                 });
 
                 adblockDialog.addEventListener('click', (e) => {
@@ -871,69 +889,136 @@
                     if (!decoding) decodeNextFrame();
                 };
 
-                socket.addEventListener('message', e => {
-                    // frames are sent as binary messages, everything else is JSON
-                    if (typeof e.data !== 'string') {
-                        // confirm receipt right away, the server waits for this before sending more frames
-                        socket.send(JSON.stringify({ type: 'frameReceived' }));
-                        drawFrame(e.data);
-                        return;
+                const attemptReconnect = async () => {
+                    if (pageUnloading || reconnecting) return;
+                    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+                    reconnecting = true;
+                    try {
+                        const nextWs = await connectWs(socketUrl, token);
+                        attachSocket(nextWs);
+                        reconnectAttempt = 0;
+                        document.body.classList.remove('disconnected');
+                        messageDiv.classList.remove('error');
+                        messageDiv.textContent = '';
+                        const targetUrl = urlInput.value.trim();
+                        if (targetUrl) {
+                            loadUrl(targetUrl);
+                        } else {
+                            sendWs({ type: 'resize', width: frame.clientWidth, height: frame.clientHeight });
+                        }
+                    } catch (err) {
+                        console.warn('WebSocket reconnect failed:', err);
+                        scheduleReconnect();
+                    } finally {
+                        reconnecting = false;
                     }
-                    const obj = JSON.parse(e.data);
-                    switch (obj.type) {
-                        case "addressChange":
-                            console.log('Loaded');
-                            messageDiv.textContent = '';
-                            urlInput.value = obj.url;
-                            setHash(obj.url);
-                            setTitle(obj.title);
-                            break;
-                        case "statusChange":
-                            statusDiv.textContent = obj.message;
-                            break;
-                        case "load": {
-                            if (obj.error) {
-                                messageDiv.textContent = "${MR.strings.label_error.localized(locale)}: " + obj.error;
-                                messageDiv.classList.add('error');
-                            } else {
-                                messageDiv.textContent = "";
-                            }
-                            urlInput.value = obj.url;
-                            setTitle(obj.title);
-                        } break;
-                        case "consoleMessage": {
-                            const lg = obj.severity == 4 ? console.error : obj.severity == 3 ? console.warn : console.log;
-                            lg(obj.source + ':' + obj.line + ':', obj.message);
-                        } break;
-                        case "copy":
-                            copy(obj.content);
-                            break;
-                        case "adBlockState": {
-                            if (obj.host !== adBlockState.host || !obj.antiAdblockDetected || !obj.enabled) {
-                                dismissedBannerHost = '';
-                            }
-                            adBlockState = obj;
-                            renderAdBlockUi();
-                        } break;
-                        default:
-                            console.warn("Unknown event", obj.type)
-                            break;
+                };
+
+                const scheduleReconnect = () => {
+                    if (pageUnloading || reconnectTimer !== null) return;
+                    const delayMs = Math.min(10000, 1000 * Math.pow(2, reconnectAttempt));
+                    reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+                    reconnectTimer = setTimeout(() => {
+                        reconnectTimer = null;
+                        attemptReconnect();
+                    }, delayMs);
+                };
+
+                const attachSocket = (ws) => {
+                    socket = ws;
+                    ws.addEventListener('message', e => {
+                        if (ws !== socket) return;
+                        // frames are sent as binary messages, everything else is JSON
+                        if (typeof e.data !== 'string') {
+                            // confirm receipt right away, the server waits for this before sending more frames
+                            sendWs({ type: 'frameReceived' });
+                            drawFrame(e.data);
+                            return;
+                        }
+                        const obj = JSON.parse(e.data);
+                        switch (obj.type) {
+                            case "addressChange":
+                                console.log('Loaded');
+                                messageDiv.textContent = '';
+                                messageDiv.classList.remove('error');
+                                urlInput.value = obj.url;
+                                setHash(obj.url);
+                                setTitle(obj.title);
+                                break;
+                            case "statusChange":
+                                statusDiv.textContent = obj.message;
+                                break;
+                            case "load": {
+                                if (obj.error) {
+                                    messageDiv.textContent = "${MR.strings.label_error.localized(locale)}: " + obj.error;
+                                    messageDiv.classList.add('error');
+                                } else {
+                                    messageDiv.textContent = "";
+                                    messageDiv.classList.remove('error');
+                                }
+                                urlInput.value = obj.url;
+                                setTitle(obj.title);
+                            } break;
+                            case "consoleMessage": {
+                                const lg = obj.severity == 4 ? console.error : obj.severity == 3 ? console.warn : console.log;
+                                lg(obj.source + ':' + obj.line + ':', obj.message);
+                            } break;
+                            case "copy":
+                                copy(obj.content);
+                                break;
+                            case "adBlockState": {
+                                if (obj.host !== adBlockState.host || !obj.antiAdblockDetected || !obj.enabled) {
+                                    dismissedBannerHost = '';
+                                }
+                                adBlockState = obj;
+                                renderAdBlockUi();
+                            } break;
+                            default:
+                                console.warn("Unknown event", obj.type)
+                                break;
+                        }
+                    });
+
+                    ws.addEventListener('close', e => {
+                        if (ws !== socket) return;
+                        if (e.wasClean) {
+                            console.log('WebSocket connection closed cleanly, code=' + e.code + ', reason=' + e.reason);
+                        } else {
+                            console.error('WebSocket connection died', e);
+                        }
+                        document.body.classList.add('disconnected');
+                        if (e.code === 1001 && e.reason === 'Other client connected') return;
+                        scheduleReconnect();
+                    });
+
+                    ws.addEventListener('error', e => {
+                        if (ws !== socket) return;
+                        messageDiv.textContent = "${MR.strings.label_error.localized(locale)}: " + (e.message || e.reason || e);
+                        messageDiv.classList.add('error');
+                        console.error('WebSocket error:', e);
+                    });
+                };
+
+                attachSocket(await connectWs(socketUrl, token));
+
+                window.addEventListener('online', () => {
+                    if (!socket || socket.readyState !== WebSocket.OPEN) {
+                        if (reconnectTimer !== null) {
+                            clearTimeout(reconnectTimer);
+                            reconnectTimer = null;
+                        }
+                        attemptReconnect();
                     }
                 });
 
-                socket.addEventListener('close', e => {
-                    if (e.wasClean) {
-                        console.log(`WebSocket connection closed cleanly, code=` + e.code + `, reason=` + e.reason);
-                    } else {
-                        console.error('WebSocket connection died', e);
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible' && (!socket || socket.readyState !== WebSocket.OPEN)) {
+                        if (reconnectTimer !== null) {
+                            clearTimeout(reconnectTimer);
+                            reconnectTimer = null;
+                        }
+                        attemptReconnect();
                     }
-                    document.body.classList.add('disconnected');
-                });
-
-                socket.addEventListener('error', e => {
-                    messageDiv.textContent = "${MR.strings.label_error.localized(locale)}: " + (e.message || e.reason || e);
-                    messageDiv.classList.add('error');
-                    console.error('WebSocket error:', e);
                 });
 
                 /// Page events
@@ -947,7 +1032,7 @@
                         frame.width = width;
                         frame.height = height;
                     }
-                    socket.send(JSON.stringify({ type: 'resize', width, height }));
+                    sendWs({ type: 'resize', width, height });
                 });
                 observer.observe(frame);
 
@@ -958,9 +1043,9 @@
                     if (e.key === "v" && e.ctrlKey === true) return;
                     if (e.key === "c" && e.ctrlKey === true) {
                         if (e.type === "keydown") {
-                            socket.send(JSON.stringify({
+                            sendWs({
                                 type: 'copy',
-                            }));
+                            });
                         }
                         return;
                     }
@@ -975,7 +1060,7 @@
                     const rect = frame.getBoundingClientRect();
                     const clickX = e.clientX !== undefined ? e.clientX - rect.left : 0;
                     const clickY = e.clientY !== undefined ? e.clientY - rect.top : 0;
-                    socket.send(JSON.stringify({
+                    sendWs({
                         type: 'event',
                         eventType: e.type,
                         clickX,
@@ -989,7 +1074,7 @@
                         clientX: e.clientX,
                         clientY: e.clientY,
                         deltaY: reverseToggle.checked && typeof e.deltaY === 'number' ? -e.deltaY : e.deltaY,
-                    }));
+                    });
                     frameInput.focus();
                 };
 
@@ -1016,7 +1101,7 @@
                             let deltaY = touch.pageY - e.touches[0].pageY;
                             if (Math.abs(deltaX) > Math.abs(deltaY)) {
                                 // assume horizontal scroll
-                                socket.send(JSON.stringify({
+                                sendWs({
                                     type: 'event',
                                     eventType: 'wheel',
                                     clickX: e.touches[0].pageX,
@@ -1025,9 +1110,9 @@
                                     clientX: e.touches[0].clientX,
                                     clientY: e.touches[0].clientY,
                                     deltaY: deltaX,
-                                }));
+                                });
                             } else {
-                                socket.send(JSON.stringify({
+                                sendWs({
                                     type: 'event',
                                     eventType: 'wheel',
                                     clickX: e.touches[0].pageX,
@@ -1035,7 +1120,7 @@
                                     clientX: e.touches[0].clientX,
                                     clientY: e.touches[0].clientY,
                                     deltaY: deltaY,
-                                }));
+                                });
                             }
                             touch = e.touches[0];
                         }
@@ -1045,10 +1130,10 @@
                     // on other browsers, the preventDefault above works so we don't get this event
                     frameInput.addEventListener('input', e => {
                         e.preventDefault();
-                        socket.send(JSON.stringify({
+                        sendWs({
                             type: 'paste',
                             data: e.data,
-                        }));
+                        });
                         e.target.value = '';
                     });
                     frameInput.addEventListener('contextmenu', e => {

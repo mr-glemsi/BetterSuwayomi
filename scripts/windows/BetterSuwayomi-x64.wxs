@@ -17,6 +17,7 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLDIR" Name="BetterSuwayomi">
         <Directory Id="BinDir" Name="bin" />
+        <Directory Id="ElectronDir" Name="electron" />
         <Directory Id="JreDir" Name="jre" />
         <Directory Id="WebUiDir" Name="webUI" />
       </Directory>
@@ -72,6 +73,10 @@
       <Files Include="$(var.SourceDir)\bin\**" />
     </ComponentGroup>
 
+    <ComponentGroup Id="ElectronFiles" Directory="ElectronDir">
+      <Files Include="$(var.SourceDir)\electron\**" />
+    </ComponentGroup>
+
     <ComponentGroup Id="JreFiles" Directory="JreDir">
       <Files Include="$(var.SourceDir)\jre\**" />
     </ComponentGroup>
@@ -86,6 +91,7 @@
       <ComponentRef Id="AppIconFile" />
       <ComponentRef Id="ProgramMenuCleanup" />
       <ComponentGroupRef Id="BinFiles" />
+      <ComponentGroupRef Id="ElectronFiles" />
       <ComponentGroupRef Id="JreFiles" />
       <ComponentGroupRef Id="WebUiFiles" />
     </Feature>

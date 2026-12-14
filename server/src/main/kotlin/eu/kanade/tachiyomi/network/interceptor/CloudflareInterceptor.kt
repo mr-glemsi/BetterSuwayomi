@@ -69,7 +69,9 @@ class CloudflareInterceptor(
         var currentResponse = originalResponse
         val hasClearance =
             network.cookieStore.get(currentRequest.url).any { it.name in COOKIE_NAMES }
-        val syncedUserAgent = network.defaultUserAgentProvider()
+        val syncedUserAgent =
+            network.clearanceAgents.find(currentRequest.url.host)
+                ?: network.defaultUserAgentProvider()
         if (hasClearance &&
             syncedUserAgent.isNotBlank() &&
             currentRequest.header("User-Agent") != syncedUserAgent
@@ -216,6 +218,7 @@ class CloudflareInterceptor(
                 logger.debug { "Falling back to FlareSolverr response" }
 
                 setUserAgent(flareResponse.solution.userAgent)
+                network.clearanceAgents.record(originalRequest.url.host, flareResponse.solution.userAgent)
 
                 return originalResponse
                     .newBuilder()
@@ -438,6 +441,12 @@ object CFClearance {
             throw CloudflareBypassException()
         } else {
             setUserAgent(flareSolverResponse.solution.userAgent)
+            network.clearanceAgents.record(originalRequest.url.host, flareSolverResponse.solution.userAgent)
+            flareSolverResponse.solution.cookies
+                .filter { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                .forEach { cookie ->
+                    network.clearanceAgents.record(cookie.domain, flareSolverResponse.solution.userAgent)
+                }
             val cookies =
                 flareSolverResponse.solution.cookies
                     .map { cookie ->

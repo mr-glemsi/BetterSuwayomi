@@ -19,8 +19,11 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.Cookie
 import okhttp3.HttpUrl
 import org.cef.CefClient
@@ -28,7 +31,10 @@ import org.cef.CefSettings
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.browser.CefRendering
+import org.cef.callback.CefJSDialogCallback
 import org.cef.handler.CefDisplayHandlerAdapter
+import org.cef.handler.CefJSDialogHandler
+import org.cef.handler.CefJSDialogHandlerAdapter
 import org.cef.handler.CefLifeSpanHandlerAdapter
 import org.cef.handler.CefLoadHandler
 import org.cef.handler.CefLoadHandlerAdapter
@@ -43,6 +49,7 @@ import org.cef.network.CefCookieManager
 import org.cef.network.CefRequest
 import uy.kohesive.injekt.injectLazy
 import xyz.nulldev.androidcompat.webkit.CefHelper
+import xyz.nulldev.androidcompat.webkit.KcefWebSettings
 import xyz.nulldev.androidcompat.webkit.dispose
 import xyz.nulldev.androidcompat.webkit.evaluateJavaScript
 import xyz.nulldev.androidcompat.webkit.evaluateJavaScriptDecoded
@@ -95,6 +102,9 @@ class KcefWebView {
 
     @Volatile
     private var currentHost: String = ""
+
+    @Volatile
+    private var webViewUserAgent: String? = null
     private val blockedCount = AtomicInteger(0)
 
     @Volatile
@@ -224,13 +234,22 @@ class KcefWebView {
                                 ?.content
                         if (!rawUa.isNullOrBlank()) {
                             val realUa = rawUa.replace("HeadlessChrome/", "Chrome/")
+                            webViewUserAgent = realUa
                             logger.info { "Syncing Chromium User-Agent: $realUa" }
                             networkHelper.setUserAgent(realUa)
                             if (rawUa != realUa) {
+                                val overrideArgs =
+                                    buildJsonObject {
+                                        put("userAgent", realUa)
+                                        KcefWebSettings.navigatorPlatformFor(realUa)?.let { put("platform", it) }
+                                        KcefWebSettings.buildUserAgentMetadata(realUa)?.let {
+                                            put("userAgentMetadata", Json.encodeToJsonElement(it))
+                                        }
+                                    }
                                 browser.devToolsClient
                                     .executeDevToolsMethod(
                                         "Emulation.setUserAgentOverride",
-                                        """{"userAgent":${JsonPrimitive(realUa)}}""",
+                                        overrideArgs.toString(),
                                     ).whenComplete { _, overrideEx ->
                                         if (overrideEx != null) {
                                             logger.warn(overrideEx) { "Failed to override WebView User-Agent" }
@@ -372,6 +391,38 @@ class KcefWebView {
         }
     }
 
+    private inner class JSDialogHandler : CefJSDialogHandlerAdapter() {
+        override fun onJSDialog(
+            browser: CefBrowser?,
+            originUrl: String?,
+            dialogType: CefJSDialogHandler.JSDialogType?,
+            messageText: String?,
+            defaultPromptText: String?,
+            callback: CefJSDialogCallback?,
+            suppressMessage: BoolRef?,
+        ): Boolean {
+            logger.debug { "Blocked WebView JS dialog ($dialogType) from $originUrl: $messageText" }
+            suppressMessage?.set(true)
+            callback?.Continue(false, "")
+            if (currentHost.isNotEmpty()) {
+                blockedCount.incrementAndGet()
+                notifyAdBlockState()
+            }
+            return true
+        }
+
+        override fun onBeforeUnloadDialog(
+            browser: CefBrowser?,
+            messageText: String?,
+            isReload: Boolean,
+            callback: CefJSDialogCallback?,
+        ): Boolean {
+            logger.debug { "Auto-accepted WebView beforeunload dialog: $messageText" }
+            callback?.Continue(true, "")
+            return true
+        }
+    }
+
     // Loosely based on
     // https://github.com/JetBrains/jcef/blob/main/java/org/cef/browser/CefBrowserOsr.java
     private inner class RenderHandler : CefRenderHandlerAdapter() {
@@ -489,6 +540,7 @@ class KcefWebView {
                     addDisplayHandler(DisplayHandler())
                     addLoadHandler(LoadHandler())
                     addRequestHandler(RequestHandler())
+                    addJSDialogHandler(JSDialogHandler())
                 }
             }
 
@@ -773,6 +825,14 @@ class KcefWebView {
                     if (count >= total - 1) {
                         try {
                             val hasClearance = collected.any { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
+                            if (hasClearance) {
+                                val ua = webViewUserAgent ?: networkHelper.defaultUserAgentProvider()
+                                collected
+                                    .filter { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
+                                    .forEach { cookie ->
+                                        networkHelper.clearanceAgents.record(cookie.domain, ua)
+                                    }
+                            }
                             networkHelper.cookieStore.addAllBatch(collected, synchronous = wait || hasClearance)
                         } catch (e: Exception) {
                             logger.warn(e) { "Persisting flushed cookies failed" }

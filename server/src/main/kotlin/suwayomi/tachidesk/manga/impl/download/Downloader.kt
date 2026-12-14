@@ -26,6 +26,7 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.manga.impl.ChapterDownloadHelper
 import suwayomi.tachidesk.manga.impl.chapter.getChapterDownloadReadyById
+import suwayomi.tachidesk.manga.impl.util.source.SourceGate
 import suwayomi.tachidesk.manga.impl.download.model.DownloadQueueItem
 import suwayomi.tachidesk.manga.impl.download.model.DownloadState.Downloading
 import suwayomi.tachidesk.manga.impl.download.model.DownloadState.Error
@@ -170,6 +171,7 @@ class Downloader(
                 download.errorMessage = null
                 step(PROGRESS, download, true)
 
+                SourceGate.awaitBackground(sourceId)
                 val chapter = getChapterDownloadReadyById(0, download.chapterId)
 
                 if (chapter.pageCount <= 0) {

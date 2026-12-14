@@ -1824,6 +1824,7 @@ class KcefWebViewProvider(
         val args =
             buildJsonObject {
                 put("userAgent", ua)
+                KcefWebSettings.navigatorPlatformFor(ua)?.let { put("platform", it) }
                 settings.getUserAgentMetadata()?.let {
                     Log.d(TAG, "Using user-agent $ua with metadata $it")
                     put("userAgentMetadata", Json.encodeToJsonElement(it))

@@ -11,6 +11,7 @@ class ChapterUserType(
     val lastReadAt: Long,
     val isDownloaded: Boolean,
     val chapterId: Int,
+    val lastPageOffset: Double = 0.0,
 ) : Node {
     constructor(row: ResultRow) : this(
         row[ChapterUserTable.isRead],
@@ -19,5 +20,6 @@ class ChapterUserType(
         row[ChapterUserTable.lastReadAt],
         row[ChapterUserTable.isDownloaded],
         row[ChapterUserTable.chapter].value,
+        row[ChapterUserTable.lastPageOffset],
     )
 }

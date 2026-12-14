@@ -40,6 +40,7 @@ import suwayomi.tachidesk.global.model.table.UserSettingsTable
 import suwayomi.tachidesk.manga.impl.Category
 import suwayomi.tachidesk.manga.impl.CategoryManga
 import suwayomi.tachidesk.manga.impl.Manga
+import suwayomi.tachidesk.manga.impl.util.source.SourceGate
 import suwayomi.tachidesk.manga.model.dataclass.CategoryDataClass
 import suwayomi.tachidesk.manga.model.dataclass.IncludeOrExclude
 import suwayomi.tachidesk.manga.model.dataclass.MangaDataClass
@@ -346,6 +347,7 @@ class Updater : IUpdater {
         tracker[job.manga.id] =
             try {
                 logger.info { "Updating ${job.manga}" }
+                job.manga.sourceId.toLongOrNull()?.let { SourceGate.awaitBackground(it) }
                 Manga.updateMangaAndChapters(
                     job.manga.id,
                     updateManga = updateManga,

@@ -41,6 +41,7 @@ class NetworkHelper(
 
     // Tachidesk -->
     val cookieStore = PersistentCookieStore(context)
+    val clearanceAgents = ClearanceAgents()
 
     init {
         CookieHandler.setDefault(
@@ -89,6 +90,17 @@ class NetworkHelper(
                         ),
                     ).addInterceptor(UncaughtExceptionInterceptor())
                     .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
+                    .addInterceptor { chain ->
+                        val request = chain.request()
+                        val hasClearance =
+                            cookieStore.get(request.url).any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                        val pinnedUa = if (hasClearance) clearanceAgents.find(request.url.host) else null
+                        if (!pinnedUa.isNullOrBlank() && request.header("User-Agent") != pinnedUa) {
+                            chain.proceed(request.newBuilder().header("User-Agent", pinnedUa).build())
+                        } else {
+                            chain.proceed(request)
+                        }
+                    }
 
             // if (preferences.verboseLogging().get()) {
             val httpLoggingInterceptor =

@@ -20,6 +20,7 @@ object ChapterUserTable : IntIdTable() {
     val isRead = bool("read").default(false)
     val isBookmarked = bool("bookmark").default(false)
     val lastPageRead = integer("last_page_read").default(0)
+    val lastPageOffset = double("last_page_offset").default(0.0)
     val lastReadAt = long("last_read_at").default(0)
 
     val isDownloaded = bool("is_downloaded").default(false)

@@ -10,6 +10,8 @@ package suwayomi.tachidesk.graphql.server
 import com.expediagroup.graphql.generator.execution.FlowSubscriptionExecutionStrategy
 import com.expediagroup.graphql.server.execution.GraphQLRequestHandler
 import com.expediagroup.graphql.server.execution.GraphQLServer
+import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
 import graphql.ExceptionWhileDataFetching
 import graphql.GraphQL
 import graphql.execution.AsyncExecutionStrategy
@@ -29,6 +31,9 @@ import suwayomi.tachidesk.server.JavalinSetup.future
 import suwayomi.tachidesk.server.user.ForbiddenException
 import suwayomi.tachidesk.server.user.UnauthorizedException
 import tools.jackson.module.kotlin.jacksonObjectMapper
+import java.io.IOException
+import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.CompletionException
 
 class TachideskGraphQLServer(
     requestParser: JavalinGraphQLRequestParser,
@@ -54,6 +59,14 @@ class TachideskGraphQLServer(
     companion object {
         private val logger = KotlinLogging.logger {}
 
+        private fun unwrapCause(throwable: Throwable): Throwable {
+            var current = throwable
+            while (current is CompletionException || current is InvocationTargetException) {
+                current = current.cause ?: break
+            }
+            return current
+        }
+
         private val exceptionHandler =
             DataFetcherExceptionHandler { handlerParameters ->
                 future {
@@ -61,10 +74,17 @@ class TachideskGraphQLServer(
                     val sourceLocation = handlerParameters.sourceLocation
                     val path = handlerParameters.path
 
-                    when (exception) {
+                    when (val cause = unwrapCause(exception)) {
                         // expected rejections (e.g. an expired token), not server faults
                         is UnauthorizedException, is ForbiddenException -> {
-                            logger.debug { "GraphQL field $path rejected: ${exception.message}" }
+                            logger.debug { "GraphQL field $path rejected: ${cause.message}" }
+                        }
+
+                        is CloudflareChallengeException, is IOException, is HttpException -> {
+                            logger.warn {
+                                "GraphQL source/network error at $path: ${cause.javaClass.simpleName}: ${cause.message}"
+                            }
+                            logger.debug(exception) { "GraphQL error stack trace at $path" }
                         }
 
                         else -> {

@@ -3,6 +3,8 @@ param(
     [string]$WebUiBuildDir = "",
     [string]$ServerJarPath = "",
     [string]$LauncherJarPath = "",
+    [string]$ElectronDir = "",
+    [string]$ElectronVersion = "37.2.5",
     [string]$WorkDir = "",
     [string]$OutMsi = "",
     [string]$WixExe = "wix",
@@ -56,7 +58,26 @@ $stageDir = Join-Path $WorkDir "stage"
 if (Test-Path $stageDir) {
     Remove-Item $stageDir -Recurse -Force
 }
-New-Item -ItemType Directory -Path (Join-Path $stageDir "bin"), (Join-Path $stageDir "webUI") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stageDir "bin"), (Join-Path $stageDir "electron"), (Join-Path $stageDir "webUI") -Force | Out-Null
+
+# 0. Resolve Electron runtime (explicit path or cached official v$ElectronVersion)
+if ([string]::IsNullOrWhiteSpace($ElectronDir) -or -not (Test-Path (Join-Path $ElectronDir "electron.exe"))) {
+    $cacheDir = Join-Path $env:LOCALAPPDATA "BetterSuwayomi-build-cache\electron-v$ElectronVersion-win32-x64"
+    if (-not (Test-Path (Join-Path $cacheDir "electron.exe"))) {
+        $zipPath = Join-Path $WorkDir "electron-v$ElectronVersion-win32-x64.zip"
+        New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+        $url = "https://github.com/electron/electron/releases/download/v$ElectronVersion/electron-v$ElectronVersion-win32-x64.zip"
+        Write-Host "Downloading Electron v$ElectronVersion from $url ..."
+        Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+        if (Test-Path $cacheDir) { Remove-Item $cacheDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        Expand-Archive -Path $zipPath -DestinationPath $cacheDir -Force
+    }
+    $ElectronDir = $cacheDir
+}
+if (-not (Test-Path (Join-Path $ElectronDir "electron.exe"))) {
+    throw "Electron runtime missing electron.exe at: $ElectronDir"
+}
 
 # 1. Compile minimal silent native EXE shim directly into clean staging
 $exeOut = Join-Path $stageDir "BetterSuwayomi.exe"
@@ -71,6 +92,12 @@ Copy-Item $ServerJarPath -Destination (Join-Path $stageDir "bin\BetterSuwayomi-S
 # 3. Copy clean WebUI build
 Copy-Item (Join-Path $WebUiBuildDir "*") -Destination (Join-Path $stageDir "webUI") -Recurse -Force
 
+# 3.5 Copy Electron runtime
+Copy-Item (Join-Path $ElectronDir "*") -Destination (Join-Path $stageDir "electron") -Recurse -Force
+if (-not (Test-Path (Join-Path $stageDir "electron\electron.exe"))) {
+    throw "Stage electron missing electron.exe"
+}
+
 # 4. Build stripped Zulu JRE runtime via jlink
 $jreOut = Join-Path $stageDir "jre"
 $modules = "java.base,java.compiler,java.datatransfer,java.xml,java.prefs,java.desktop,java.instrument,java.logging,java.management,java.security.sasl,java.naming,java.rmi,java.management.rmi,java.net.http,java.scripting,java.security.jgss,java.transaction.xa,java.sql,java.sql.rowset,java.xml.crypto,java.se,jdk.accessibility,jdk.internal.jvmstat,jdk.attach,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi,jdk.jdwp.agent,jdk.jdi,jdk.localedata,jdk.management,jdk.net,jdk.unsupported,jdk.unsupported.desktop,jdk.zipfs"
@@ -82,7 +109,7 @@ if (-not (Test-Path (Join-Path $jreOut "bin\javaw.exe"))) {
 
 # 5. Mandatory privacy & cleanliness audit before MSI packaging
 $topDirs = (Get-ChildItem $stageDir -Directory | Select-Object -ExpandProperty Name | Sort-Object) -join ","
-if ($topDirs -ne "bin,jre,webUI") { throw "Unexpected stage top dirs: $topDirs" }
+if ($topDirs -ne "bin,electron,jre,webUI") { throw "Unexpected stage top dirs: $topDirs" }
 $topFiles = Get-ChildItem $stageDir -File | Select-Object -ExpandProperty Name
 $expectedTop = @("BetterOrange.ico", "BetterSuwayomi-Launcher.jar", "BetterSuwayomi.exe")
 if ($topFiles.Count -ne $expectedTop.Count -or ($topFiles | Where-Object { $_ -notin $expectedTop })) {

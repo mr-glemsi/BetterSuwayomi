@@ -392,7 +392,7 @@ class KcefWebSettings : WebSettings() {
 
     fun getUserAgentMetadataMap() = (userAgentMetadata ?: defaultUserAgentMetadata()).toMap()
 
-    fun getUserAgentMetadata() = userAgentMetadata
+    fun getUserAgentMetadata() = userAgentMetadata ?: userAgentString?.let(::buildUserAgentMetadata)
 
     override fun setNeedInitialFocus(p0: Boolean) {
         needInitialFocus = p0
@@ -566,9 +566,109 @@ class KcefWebSettings : WebSettings() {
     }
 
     companion object {
+        private val CHROME_VERSION_REGEX = Regex("""(?:Headless)?Chrome/(\d+)((?:\.\d+)+)""")
+        private val ANDROID_VERSION_REGEX = Regex("""Android\s+(\d+(?:\.\d+)*)""")
+
         fun defaultUserAgent() = System.getProperty("http.agent")
 
-        // TODO: Should we support basic parsing of UA? Currently if no metadata is provided, metadata and UA will mismatch
+        fun navigatorPlatformFor(userAgent: String): String? =
+            when {
+                "Windows" in userAgent -> "Win32"
+                "Mac OS X" in userAgent || "Macintosh" in userAgent -> "MacIntel"
+                "Android" in userAgent -> "Linux armv81"
+                "Linux" in userAgent -> "Linux x86_64"
+                else -> null
+            }
+
+        fun buildUserAgentMetadata(userAgent: String): UserAgentMetadata? {
+            val match = CHROME_VERSION_REGEX.find(userAgent) ?: return null
+            val majorVersion = match.groupValues[1]
+            val fullVersion = "$majorVersion${match.groupValues[2]}"
+
+            val (platform, platformVersion, architecture, bitness, mobile, formFactors) =
+                when {
+                    "Android" in userAgent -> {
+                        val rawVer = ANDROID_VERSION_REGEX.find(userAgent)?.groupValues?.getOrNull(1) ?: "15"
+                        val parts = rawVer.split('.').toMutableList()
+                        while (parts.size < 3) parts.add("0")
+                        MetadataPlatformSpec(
+                            platform = "Android",
+                            platformVersion = parts.take(3).joinToString("."),
+                            architecture = "",
+                            bitness = "",
+                            mobile = true,
+                            formFactors = listOf("Mobile"),
+                        )
+                    }
+
+                    "Windows" in userAgent -> {
+                        MetadataPlatformSpec(
+                            platform = "Windows",
+                            platformVersion = "15.0.0",
+                            architecture = "x86",
+                            bitness = "64",
+                            mobile = false,
+                            formFactors = listOf("Desktop"),
+                        )
+                    }
+
+                    "Mac OS X" in userAgent || "Macintosh" in userAgent -> {
+                        MetadataPlatformSpec(
+                            platform = "macOS",
+                            platformVersion = "14.0.0",
+                            architecture = "x86",
+                            bitness = "64",
+                            mobile = false,
+                            formFactors = listOf("Desktop"),
+                        )
+                    }
+
+                    else -> {
+                        MetadataPlatformSpec(
+                            platform = "Linux",
+                            platformVersion = "6.0.0",
+                            architecture = "x86",
+                            bitness = "64",
+                            mobile = false,
+                            formFactors = listOf("Desktop"),
+                        )
+                    }
+                }
+
+            return UserAgentMetadata(
+                architecture = architecture,
+                mobile = mobile,
+                model = "",
+                platform = platform,
+                platformVersion = platformVersion,
+                bitness = bitness,
+                brands =
+                    listOf(
+                        UserAgentBrandVersion("Google Chrome", majorVersion),
+                        UserAgentBrandVersion("Chromium", majorVersion),
+                        UserAgentBrandVersion("Not)A;Brand", "24"),
+                    ),
+                formFactors = formFactors,
+                fullVersionList =
+                    listOf(
+                        UserAgentBrandVersion("Google Chrome", fullVersion),
+                        UserAgentBrandVersion("Chromium", fullVersion),
+                        UserAgentBrandVersion("Not)A;Brand", "24.0.0.0"),
+                    ),
+                wow64 = false,
+                fullVersion = fullVersion,
+            )
+        }
+
+        private data class MetadataPlatformSpec(
+            val platform: String,
+            val platformVersion: String,
+            val architecture: String,
+            val bitness: String,
+            val mobile: Boolean,
+            val formFactors: List<String>,
+        )
+
         fun defaultUserAgentMetadata() =
             UserAgentMetadata(
                 "",

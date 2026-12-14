@@ -28,9 +28,11 @@ import suwayomi.tachidesk.manga.impl.Chapter
 import suwayomi.tachidesk.manga.impl.Manga
 import suwayomi.tachidesk.manga.impl.chapter.getChapterDownloadReadyById
 import suwayomi.tachidesk.manga.impl.sync.KoreaderSyncService
+import suwayomi.tachidesk.manga.impl.util.source.SourceGate
 import suwayomi.tachidesk.manga.model.table.ChapterMetaTable
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.ChapterUserTable
+import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.getWithUserData
 import suwayomi.tachidesk.server.JavalinSetup.future
 import java.net.URLEncoder
@@ -47,6 +49,7 @@ class ChapterMutation {
         val isBookmarked: Boolean? = null,
         val isRead: Boolean? = null,
         val lastPageRead: Int? = null,
+        val lastPageOffset: Double? = null,
     )
 
     data class UpdateChapterPayload(
@@ -93,7 +96,11 @@ class ChapterMutation {
                 } else {
                     emptyMap()
                 }
-            if (patch.isRead != null || patch.isBookmarked != null || patch.lastPageRead != null) {
+            val normalizedOffset =
+                patch.lastPageOffset?.let { offset ->
+                    if (offset.isNaN()) 0.0 else offset.coerceIn(0.0, 1.0)
+                }
+            if (patch.isRead != null || patch.isBookmarked != null || patch.lastPageRead != null || normalizedOffset != null) {
                 val now = Instant.now().epochSecond
 
                 ChapterUserTable.batchUpsert(ids, ChapterUserTable.chapter, ChapterUserTable.user) { chapterId ->
@@ -109,6 +116,13 @@ class ChapterMutation {
                     patch.lastPageRead?.also {
                         this[ChapterUserTable.lastPageRead] =
                             it.coerceAtMost(chapterIdToPageCount[chapterId] ?: 0).coerceAtLeast(0)
+                        if (normalizedOffset == null) {
+                            this[ChapterUserTable.lastPageOffset] = 0.0
+                        }
+                        this[ChapterUserTable.lastReadAt] = now
+                    }
+                    normalizedOffset?.also {
+                        this[ChapterUserTable.lastPageOffset] = it
                         this[ChapterUserTable.lastReadAt] = now
                     }
                 }
@@ -246,7 +260,21 @@ class ChapterMutation {
         val (clientMutationId, mangaId) = input
 
         return future {
-            Manga.updateMangaAndChapters(mangaId, updateManga = false)
+            val sourceId =
+                transaction {
+                    MangaTable
+                        .select(MangaTable.sourceReference)
+                        .where { MangaTable.id eq mangaId }
+                        .firstOrNull()
+                        ?.get(MangaTable.sourceReference)
+                }
+            if (sourceId != null) {
+                SourceGate.withForeground(sourceId) {
+                    Manga.updateMangaAndChapters(mangaId, updateManga = false)
+                }
+            } else {
+                Manga.updateMangaAndChapters(mangaId, updateManga = false)
+            }
 
             val chapters =
                 transaction {
@@ -518,7 +546,22 @@ class ChapterMutation {
         val paramsMap = input.toParams()
 
         return future {
-            var chapter = getChapterDownloadReadyById(userId, chapterId)
+            val sourceId =
+                transaction {
+                    (ChapterTable innerJoin MangaTable)
+                        .select(MangaTable.sourceReference)
+                        .where { ChapterTable.id eq chapterId }
+                        .firstOrNull()
+                        ?.get(MangaTable.sourceReference)
+                }
+            var chapter =
+                if (sourceId != null) {
+                    SourceGate.withForeground(sourceId) {
+                        getChapterDownloadReadyById(userId, chapterId)
+                    }
+                } else {
+                    getChapterDownloadReadyById(userId, chapterId)
+                }
             val syncResult = KoreaderSyncService.checkAndPullProgress(userId, chapter.id)
             var syncConflictInfo: SyncConflictInfoType? = null
 

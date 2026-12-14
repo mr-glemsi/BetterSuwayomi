@@ -16,6 +16,7 @@ import org.jetbrains.exposed.v1.core.like
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.batchUpsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import suwayomi.tachidesk.graphql.directives.RequireAuth
@@ -26,6 +27,7 @@ import suwayomi.tachidesk.graphql.types.MetaInput
 import suwayomi.tachidesk.manga.impl.Library
 import suwayomi.tachidesk.manga.impl.Manga
 import suwayomi.tachidesk.manga.impl.update.IUpdater
+import suwayomi.tachidesk.manga.impl.util.source.SourceGate
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.MangaMetaTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
@@ -187,7 +189,21 @@ class MangaMutation {
         val (clientMutationId, id) = input
 
         return future {
-            Manga.updateMangaAndChapters(id, updateChapters = false)
+            val sourceId =
+                transaction {
+                    MangaTable
+                        .select(MangaTable.sourceReference)
+                        .where { MangaTable.id eq id }
+                        .firstOrNull()
+                        ?.get(MangaTable.sourceReference)
+                }
+            if (sourceId != null) {
+                SourceGate.withForeground(sourceId) {
+                    Manga.updateMangaAndChapters(id, updateChapters = false)
+                }
+            } else {
+                Manga.updateMangaAndChapters(id, updateChapters = false)
+            }
 
             val manga =
                 transaction {
@@ -226,13 +242,31 @@ class MangaMutation {
         val (clientMutationId, id, fetchManga, fetchChapters) = input
 
         return future {
+            val sourceId =
+                transaction {
+                    MangaTable
+                        .select(MangaTable.sourceReference)
+                        .where { MangaTable.id eq id }
+                        .firstOrNull()
+                        ?.get(MangaTable.sourceReference)
+                }
             val error =
                 try {
-                    Manga.updateMangaAndChapters(
-                        mangaId = id,
-                        updateManga = fetchManga,
-                        updateChapters = fetchChapters,
-                    )
+                    if (sourceId != null) {
+                        SourceGate.withForeground(sourceId) {
+                            Manga.updateMangaAndChapters(
+                                mangaId = id,
+                                updateManga = fetchManga,
+                                updateChapters = fetchChapters,
+                            )
+                        }
+                    } else {
+                        Manga.updateMangaAndChapters(
+                            mangaId = id,
+                            updateManga = fetchManga,
+                            updateChapters = fetchChapters,
+                        )
+                    }
                     null
                 } catch (e: Exception) {
                     KotlinLogging.logger { }.error(e) { "Error updating manga and chapters" }
