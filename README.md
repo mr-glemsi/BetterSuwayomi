@@ -3,43 +3,24 @@
 [![Latest Release](https://img.shields.io/github/v/release/mr-glemsi/BetterSuwayomi?label=download&color=ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)
 [![BetterSuwayomi WebUI](https://img.shields.io/badge/WebUI-BetterSuwayomi-ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi-WebUI)
 
-**BetterSuwayomi** is a customized fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), adding quality-of-life features, readable themes, a multilingual Ember Orange desktop launcher, and a self-contained Windows installer with bundled Java and Electron desktop mode.
+**BetterSuwayomi** is a fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), focused on discovery, Cloudflare & WebView reliability, tracker/extension workflows, and UI polish.
 
 ## What's New in BetterSuwayomi
 
-- **Unified Discover Page & Smarter Search**
-  - Browse series from your extensions in a single **Discover** feed with filters.
-  - Groups matching titles across multiple extensions into one entry so you can choose your preferred source directly.
-  - Improved **Global Search** matching so results are easier to find.
-- **Extensions Made Easier**
-  - Pin **favorite extensions** and filter extension lists quickly.
-  - Export and restore your installed extension list via a **JSON backup file** (package metadata only).
-- **Built-In Cloudflare Helper**
-  - Dedicated **Cloudflare** page to scan source reachability and clear checks in an integrated WebView window.
-  - Automatically groups duplicate multi-language entries sharing the same site domain into one card (e.g., `TR, EN, +8`) so you only verify each site once.
-  - Hardened cookie persistence, Chromium User-Agent synchronization, and WebView cookie flushing so cleared sources stay unlocked more reliably.
-  - Built-in **WebView Ad & Popup Blocker**: blocks background popup windows and third-party ad networks (while keeping Cloudflare/captcha checks intact), detects anti-adblock notices automatically, and lets you disable blocking per site once or permanently.
-- **Better Tracking & Library Updates**
-  - Refresh library updates and linked trackers (AniList, MyAnimeList, etc.) together from one dialog.
-  - Optional **Tracking** setting *(disabled by default)* to mark local numbered chapters as read up to your tracker's chapter count on bind/sync, without erasing bookmarks, reading history timestamps, or higher local progress.
-- **Cleaner Design & Readable Themes**
-  - Added the **Ember Orange** theme and custom BetterSuwayomi icons.
-  - Recalibrated contrast and saturation across all **14 light and dark themes** and refined unread cover badges and continue-reading buttons.
-- **Reading, Ratings & History Extras**
-  - Added **Community Manga Ratings** (AniList & MyAnimeList scores and vote counts) directly on series detail pages without requiring a linked tracker.
-  - Added **Clear History** to remove reading history entries while preserving chapter read status.
-  - Refined reader layout options and added an estimated next-chapter release indicator.
-- **Multi-Language Support & Desktop Launcher**
-  - Full **Turkish** localization alongside updated **English** translations in the WebUI.
-  - Native Darklaf **Ember Orange** desktop launcher matching upstream Suwayomi's layout with automatic system-language detection across **34 languages**.
+- **Unified Discover Page & Smarter Search** — Single **Discover** feed with cross-source filters, grouped multi-source title picker, and improved **Global Search** matching.
+- **Built-In Cloudflare & WebView Improvements** — Dedicated **Cloudflare** scan & verification page, automatic same-domain multi-language grouping (`TR, EN, +8`), Client Hints + per-domain User-Agent pinning, built-in **WebView Ad/Popup/Alert Blocker** with per-site toggles, and WebView WebSocket auto-reconnect.
+- **Extensions Made Easier** — Pin **favorite extensions**, export/restore extension lists as **JSON**, and one-click **Install missing extensions from library**.
+- **Better Tracking & Community Ratings** — Combined library & tracker refresh dialog, opt-in setting to mark local chapters read up to tracker progress, and **Community Manga Ratings** (AniList / MyAnimeList) without requiring a linked tracker.
+- **Reading, Themes & Localization** — Exact vertical scroll position resume for Webtoon/long-strip chapters, dash-separated subchapter parsing (`14-2` → `14.2`), **Clear History** without losing read status, estimated next-chapter indicator, **Ember Orange** theme, recalibrated contrast across all 14 themes, and full **Turkish** localization.
+- **Performance & Reliability** — Foreground user requests (reading, browsing, search) take priority over background updates/downloads on the same source, faster H2 category counts, and safe truncation of oversized backup metadata.
 
-## Quick Download
+## Download
 
 Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)**:
 
-- **`BetterSuwayomi-v1.0.2-win-x64.msi`** *(Recommended for Windows)* — Self-contained Windows installer with bundled Java 25 runtime, Electron (`v37.2.5`), server, multilingual Ember Orange launcher, and BetterSuwayomi WebUI. Opens at `http://127.0.0.1:24567`.
-- **`BetterSuwayomi-v1.0.2-win-x64.zip`** *(Windows Portable)* — Extract and run `BetterSuwayomi.exe` (includes Electron `v37.2.5`; requires Java 21+).
-- **`BetterSuwayomi-Server-v1.0.2.jar`** *(Linux / macOS / Manual Setup)* — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.2.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** in your `webUI` folder with `server.webUIFlavor = CUSTOM` in `server.conf`.
+- **`BetterSuwayomi-v1.0.2-win-x64.msi`** — Windows installer.
+- **`BetterSuwayomi-v1.0.2-win-x64.zip`** — Windows portable archive (requires Java 21+).
+- **`BetterSuwayomi-Server-v1.0.2.jar`** — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.2.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** (`server.webUIFlavor = CUSTOM`).
 
 ---
 
