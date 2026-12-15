@@ -9,7 +9,7 @@ import java.io.BufferedReader
 
 const val MainClass = "suwayomi.tachidesk.MainKt"
 
-const val betterSuwayomiVersion = "v1.0.4"
+const val betterSuwayomiVersion = "v1.0.5"
 const val betterSuwayomiGithubUrl = "https://github.com/mr-glemsi/BetterSuwayomi"
 
 // should be bumped with each stable release
