@@ -1789,7 +1789,7 @@ class Launcher : Form {
 
             proc = Process.Start(new ProcessStartInfo(
                 javaExe,
-                "-Xms64m -Xmx4G -XX:ActiveProcessorCount=2 -XX:+UseSerialGC --add-exports=java.desktop/sun.awt=ALL-UNNAMED -cp \".;lib/*\" DesktopServer"
+                "-Xms64m -Xmx4G -XX:ActiveProcessorCount=2 -XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=25 -XX:+ShrinkHeapInSteps --add-exports=java.desktop/sun.awt=ALL-UNNAMED -cp \".;lib/*\" DesktopServer"
             ) {
                 WorkingDirectory = Path.Combine(Application.StartupPath, "bin"),
                 UseShellExecute = false,

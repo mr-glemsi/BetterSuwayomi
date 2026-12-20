@@ -209,6 +209,7 @@ class Downloader(
                         }
                     }
                 }
+                suwayomi.tachidesk.manga.impl.Page.invalidateChapterCache(download.chapterId)
                 finishDownload(downloadLogger, download)
             } catch (e: CancellationException) {
                 downloadLogger.debug { "Downloader was stopped" }

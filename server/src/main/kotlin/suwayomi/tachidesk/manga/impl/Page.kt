@@ -11,11 +11,13 @@ import eu.kanade.tachiyomi.source.local.LocalSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.reactivecircus.cache4k.Cache
 import kotlinx.coroutines.flow.StateFlow
 import libcore.net.MimeUtils
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
@@ -23,9 +25,9 @@ import suwayomi.tachidesk.graphql.types.DownloadConversion
 import suwayomi.tachidesk.manga.impl.util.getChapterCachePath
 import suwayomi.tachidesk.manga.impl.util.source.GetSource.getSourceOrNull
 import suwayomi.tachidesk.manga.impl.util.source.SourceGate
-import org.jetbrains.exposed.v1.jdbc.select
 import suwayomi.tachidesk.manga.impl.util.storage.ImageResponse.getImageResponse
 import suwayomi.tachidesk.manga.impl.util.storage.ImageUtil
+import suwayomi.tachidesk.manga.impl.util.storage.StorageManager
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.PageTable
@@ -37,13 +39,128 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
 import javax.imageio.ImageWriter
+import kotlin.time.Duration.Companion.minutes
 
 object Page {
     private val logger = KotlinLogging.logger {}
+
+    private data class CachedPageRow(
+        val index: Int,
+        val url: String,
+        @Volatile var imageUrl: String?,
+    )
+
+    private data class CachedChapterPageMeta(
+        val mangaId: Int,
+        val chapterId: Int,
+        val sourceOrder: Int,
+        val sourceReference: Long,
+        val chapterUrl: String,
+        val isDownloaded: Boolean,
+        val pageCount: Int,
+        val pages: List<CachedPageRow>,
+    )
+
+    private val chapterMetaCache =
+        Cache
+            .Builder<Int, CachedChapterPageMeta>()
+            .maximumCacheSize(100)
+            .expireAfterWrite(5.minutes)
+            .build()
+
+    private val chapterIndexLookup = ConcurrentHashMap<Pair<Int, Int>, Int>()
+
+    fun invalidateChapterCache(chapterId: Int) {
+        val previous = chapterMetaCache.get(chapterId)
+        chapterMetaCache.invalidate(chapterId)
+        if (previous != null) {
+            chapterIndexLookup.remove(previous.mangaId to previous.sourceOrder)
+            StorageManager.invalidateMemoryChapter(previous.mangaId, chapterId)
+        }
+    }
+
+    fun invalidateMangaCache(mangaId: Int) {
+        val matchingChapterIds =
+            chapterIndexLookup.entries
+                .filter { it.key.first == mangaId }
+                .map { it.value }
+        matchingChapterIds.forEach { chapterMetaCache.invalidate(it) }
+        chapterIndexLookup.keys.removeIf { it.first == mangaId }
+        StorageManager.invalidateMemoryManga(mangaId)
+    }
+
+    private fun loadChapterPageMeta(
+        mangaId: Int,
+        chapterId: Int?,
+        chapterIndex: Int?,
+    ): CachedChapterPageMeta {
+        val resolvedChapterId =
+            chapterId
+                ?: chapterIndex?.let { chapterIndexLookup[mangaId to it] }
+
+        if (resolvedChapterId != null) {
+            chapterMetaCache.get(resolvedChapterId)?.let { cached ->
+                if (cached.mangaId == mangaId && (chapterIndex == null || cached.sourceOrder == chapterIndex)) {
+                    return cached
+                }
+            }
+        }
+
+        // Single transaction fetching manga source, chapter metadata, and ordered page list together.
+        val loaded =
+            transaction {
+                val joinedRow =
+                    (ChapterTable innerJoin MangaTable)
+                        .select(
+                            MangaTable.sourceReference,
+                            ChapterTable.id,
+                            ChapterTable.sourceOrder,
+                            ChapterTable.url,
+                            ChapterTable.isDownloaded,
+                            ChapterTable.pageCount,
+                        ).where {
+                            if (chapterId != null) {
+                                (ChapterTable.id eq chapterId) and (MangaTable.id eq mangaId)
+                            } else {
+                                (ChapterTable.manga eq mangaId) and (ChapterTable.sourceOrder eq chapterIndex!!)
+                            }
+                        }.first()
+
+                val dbChapterId = joinedRow[ChapterTable.id].value
+                val pages =
+                    PageTable
+                        .select(PageTable.index, PageTable.url, PageTable.imageUrl)
+                        .where { PageTable.chapter eq dbChapterId }
+                        .orderBy(PageTable.index to SortOrder.ASC)
+                        .map { row ->
+                            CachedPageRow(
+                                index = row[PageTable.index],
+                                url = row[PageTable.url],
+                                imageUrl = row[PageTable.imageUrl],
+                            )
+                        }
+
+                CachedChapterPageMeta(
+                    mangaId = mangaId,
+                    chapterId = dbChapterId,
+                    sourceOrder = joinedRow[ChapterTable.sourceOrder],
+                    sourceReference = joinedRow[MangaTable.sourceReference],
+                    chapterUrl = joinedRow[ChapterTable.url],
+                    isDownloaded = joinedRow[ChapterTable.isDownloaded],
+                    pageCount = joinedRow[ChapterTable.pageCount],
+                    pages = pages,
+                )
+            }
+
+        chapterMetaCache.put(loaded.chapterId, loaded)
+        chapterIndexLookup[loaded.mangaId to loaded.sourceOrder] = loaded.chapterId
+        return loaded
+    }
 
     /**
      * A page might have a imageUrl ready from the get go, or we might need to
@@ -65,55 +182,38 @@ object Page {
         chapterIndex: Int? = null,
         index: Int,
         progressFlow: ((StateFlow<Int>) -> Unit)? = null,
+        allowMemoryCacheOnly: Boolean = false,
     ): Pair<InputStream, String> {
-        val mangaEntry = transaction { MangaTable.selectAll().where { MangaTable.id eq mangaId }.first() }
-        val chapterEntry =
-            transaction {
-                if (chapterId != null) {
-                    ChapterTable
-                        .selectAll()
-                        .where { ChapterTable.id eq chapterId }
-                        .first()
-                } else {
-                    ChapterTable
-                        .selectAll()
-                        .where { ChapterTable.manga eq mangaId and (ChapterTable.sourceOrder eq chapterIndex!!) }
-                        .first()
-                }
-            }
-        val chapterId = chapterEntry[ChapterTable.id].value
+        var meta = loadChapterPageMeta(mangaId, chapterId, chapterIndex)
+        if (index < 0 || index >= meta.pages.size) {
+            // Re-fetch once in case pages were just populated concurrently.
+            invalidateChapterCache(meta.chapterId)
+            meta = loadChapterPageMeta(mangaId, chapterId, chapterIndex)
+        }
+        val resolvedChapterId = meta.chapterId
 
         try {
-            if (chapterEntry[ChapterTable.isDownloaded]) {
-                return ChapterDownloadHelper.getImage(mangaId, chapterId, index)
+            if (meta.isDownloaded) {
+                return ChapterDownloadHelper.getImage(mangaId, resolvedChapterId, index)
             }
         } catch (_: Exception) {
             // ignore and fetch again
         }
 
-        val pageEntry =
-            transaction {
-                PageTable
-                    .selectAll()
-                    .where { (PageTable.chapter eq chapterId) }
-                    .orderBy(PageTable.index to SortOrder.ASC)
-                    .limit(1)
-                    .offset(index.toLong())
-                    .first()
-            }
+        val pageEntry = meta.pages[index]
         val tachiyomiPage =
             Page(
-                pageEntry[PageTable.index],
-                pageEntry[PageTable.url],
-                pageEntry[PageTable.imageUrl],
+                pageEntry.index,
+                pageEntry.url,
+                pageEntry.imageUrl,
             )
         progressFlow?.invoke(tachiyomiPage.progress)
 
         // we treat Local source differently
-        if (mangaEntry[MangaTable.sourceReference] == LocalSource.ID) {
+        if (meta.sourceReference == LocalSource.ID) {
             // is of archive format
-            if (LocalSource.pageCache.containsKey(chapterEntry[ChapterTable.url])) {
-                val pageStream = LocalSource.pageCache[chapterEntry[ChapterTable.url]]!![index]
+            if (LocalSource.pageCache.containsKey(meta.chapterUrl)) {
+                val pageStream = LocalSource.pageCache[meta.chapterUrl]!![index]
                 return pageStream() to (ImageUtil.findImageType { pageStream() }?.mime ?: "image/jpeg")
             }
 
@@ -122,23 +222,34 @@ object Page {
             return imageFile.inputStream() to (ImageUtil.findImageType { imageFile.inputStream() }?.mime ?: "image/jpeg")
         }
 
-        val source = getSourceOrNull(mangaEntry[MangaTable.sourceReference])!!
+        val source = getSourceOrNull(meta.sourceReference)!!
         source as HttpSource
 
-        if (pageEntry[PageTable.imageUrl] == null) {
+        if (pageEntry.imageUrl == null) {
             val trueImageUrl = getTrueImageUrl(tachiyomiPage, source)
+            pageEntry.imageUrl = trueImageUrl
             transaction {
-                PageTable.update({ (PageTable.chapter eq chapterId) and (PageTable.index eq index) }) {
+                PageTable.update({ (PageTable.chapter eq resolvedChapterId) and (PageTable.index eq index) }) {
                     it[imageUrl] = trueImageUrl
                 }
             }
         }
 
-        val fileName = getPageName(index, chapterEntry[ChapterTable.pageCount])
+        if (allowMemoryCacheOnly && serverConfig.streamOnlinePagesInMemory.value) {
+            return StorageManager.getOrFetchMemoryPage(
+                mangaId = mangaId,
+                chapterId = resolvedChapterId,
+                pageIndex = index,
+            ) {
+                source.getImage(tachiyomiPage)
+            }
+        }
 
-        val cacheSaveDir = getChapterCachePath(mangaId, chapterId)
+        val fileName = getPageName(index, meta.pageCount)
 
-        // Note: don't care about invalidating cache because OS cache is not permanent
+        val cacheSaveDir = getChapterCachePath(mangaId, resolvedChapterId)
+
+        // Note: temporary online page cache is bounded by StorageManager LRU cleanup
         return getImageResponse(cacheSaveDir, fileName) {
             source.getImage(tachiyomiPage)
         }
@@ -151,29 +262,27 @@ object Page {
         index: Int,
         format: String? = null,
     ): Pair<InputStream, String> {
-        val sourceId =
-            transaction {
-                MangaTable
-                    .select(MangaTable.sourceReference)
-                    .where { MangaTable.id eq mangaId }
-                    .firstOrNull()
-                    ?.get(MangaTable.sourceReference)
-            }?.takeIf { it != LocalSource.ID }
+        val meta = loadChapterPageMeta(mangaId = mangaId, chapterId = null, chapterIndex = chapterIndex)
+        val sourceId = meta.sourceReference.takeIf { it != LocalSource.ID }
 
         suspend fun fetchPage(): Pair<InputStream, String> =
             if (sourceId != null) {
                 SourceGate.withForeground(sourceId) {
                     getPageImage(
                         mangaId = mangaId,
+                        chapterId = meta.chapterId,
                         chapterIndex = chapterIndex,
                         index = index,
+                        allowMemoryCacheOnly = true,
                     )
                 }
             } else {
                 getPageImage(
                     mangaId = mangaId,
+                    chapterId = meta.chapterId,
                     chapterIndex = chapterIndex,
                     index = index,
+                    allowMemoryCacheOnly = true,
                 )
             }
 

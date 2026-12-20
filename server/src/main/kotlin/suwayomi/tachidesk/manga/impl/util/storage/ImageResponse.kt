@@ -7,6 +7,7 @@ package suwayomi.tachidesk.manga.impl.util.storage
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import io.github.reactivecircus.cache4k.Cache
 import libcore.net.MimeUtils
 import okhttp3.Response
 import okhttp3.internal.closeQuietly
@@ -17,26 +18,55 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.minutes
 
 object ImageResponse {
     private fun pathToInputStream(path: String): InputStream = FileInputStream(path).buffered()
 
     private val knownExtensions = ImageUtil.ImageType.entries.map { it.extension } + listOf("jpeg", "tmp")
 
+    private val resolvedFilePathCache =
+        Cache
+            .Builder<String, String>()
+            .maximumCacheSize(2000)
+            .expireAfterAccess(10.minutes)
+            .build()
+
+    private fun pathCacheKey(
+        directoryPath: String,
+        fileName: String,
+    ): String = "$directoryPath/$fileName"
+
     /** find file with name when file extension is not known */
     fun findFileNameStartingWith(
         directoryPath: String,
         fileName: String,
     ): String? {
+        val cacheKey = pathCacheKey(directoryPath, fileName)
+        resolvedFilePathCache.get(cacheKey)?.let { cachedPath ->
+            if (File(cachedPath).isFile) {
+                return cachedPath
+            }
+            resolvedFilePathCache.invalidate(cacheKey)
+        }
+
         // avoids listing the whole directory when possible
         knownExtensions.firstOrNull { File(directoryPath, "$fileName.$it").isFile }?.let {
-            return "$directoryPath/$fileName.$it"
+            val found = "$directoryPath/$fileName.$it"
+            if (it != "tmp") {
+                resolvedFilePathCache.put(cacheKey, found)
+            }
+            return found
         }
 
         val target = "$fileName."
         File(directoryPath).listFiles().orEmpty().forEach { file ->
             if (file.name.startsWith(target)) {
-                return "$directoryPath/${file.name}"
+                val found = "$directoryPath/${file.name}"
+                if (!found.endsWith(".tmp")) {
+                    resolvedFilePathCache.put(cacheKey, found)
+                }
+                return found
             }
         }
         return null
@@ -184,6 +214,7 @@ object ImageResponse {
         val actualSavePath = "$filePath.$extension"
 
         Files.move(tmpSaveFile.toPath(), File(actualSavePath).toPath(), StandardCopyOption.REPLACE_EXISTING)
+        resolvedFilePathCache.put(filePath, actualSavePath)
         return Pair(actualSavePath, imageType?.mime ?: mimeType ?: "image/jpeg")
     }
 
@@ -191,11 +222,20 @@ object ImageResponse {
         saveDir: String,
         fileName: String,
     ) {
+        val cacheKey = pathCacheKey(saveDir, fileName)
         val cachedFile = findFileNameStartingWith(saveDir, fileName)
+        resolvedFilePathCache.invalidate(cacheKey)
         cachedFile?.also {
             File(it).delete()
         }
     }
 
-    fun clearImages(saveDir: String): Boolean = File(saveDir).deleteRecursively()
+    fun invalidatePathCache() {
+        resolvedFilePathCache.invalidateAll()
+    }
+
+    fun clearImages(saveDir: String): Boolean {
+        resolvedFilePathCache.invalidateAll()
+        return File(saveDir).deleteRecursively()
+    }
 }

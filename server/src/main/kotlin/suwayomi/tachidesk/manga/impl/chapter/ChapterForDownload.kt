@@ -129,6 +129,7 @@ suspend fun refreshChapterPageList(
             }
             clampLastPageReads(chapterId, pageList.size)
         }
+        suwayomi.tachidesk.manga.impl.Page.invalidateChapterCache(chapterId)
         pageList.size
     }
 }

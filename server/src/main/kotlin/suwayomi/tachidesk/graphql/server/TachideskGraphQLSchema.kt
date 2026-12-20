@@ -34,6 +34,7 @@ import suwayomi.tachidesk.graphql.mutations.MangaMutation
 import suwayomi.tachidesk.graphql.mutations.MetaMutation
 import suwayomi.tachidesk.graphql.mutations.SettingsMutation
 import suwayomi.tachidesk.graphql.mutations.SourceMutation
+import suwayomi.tachidesk.graphql.mutations.StorageMutation
 import suwayomi.tachidesk.graphql.mutations.SyncMutation
 import suwayomi.tachidesk.graphql.mutations.TrackMutation
 import suwayomi.tachidesk.graphql.mutations.UpdateMutation
@@ -48,10 +49,12 @@ import suwayomi.tachidesk.graphql.queries.ExtensionQuery
 import suwayomi.tachidesk.graphql.queries.ExtensionStoreQuery
 import suwayomi.tachidesk.graphql.queries.InfoQuery
 import suwayomi.tachidesk.graphql.queries.KoreaderSyncQuery
+import suwayomi.tachidesk.graphql.queries.LibraryHealthQuery
 import suwayomi.tachidesk.graphql.queries.MangaQuery
 import suwayomi.tachidesk.graphql.queries.MetaQuery
 import suwayomi.tachidesk.graphql.queries.SettingsQuery
 import suwayomi.tachidesk.graphql.queries.SourceQuery
+import suwayomi.tachidesk.graphql.queries.StorageQuery
 import suwayomi.tachidesk.graphql.queries.SyncQuery
 import suwayomi.tachidesk.graphql.queries.TrackQuery
 import suwayomi.tachidesk.graphql.queries.UpdateQuery
@@ -117,10 +120,12 @@ object GraphQLSchemaProvider {
                         TopLevelObject(ExtensionStoreQuery()),
                         TopLevelObject(InfoQuery()),
                         TopLevelObject(KoreaderSyncQuery()),
+                        TopLevelObject(LibraryHealthQuery()),
                         TopLevelObject(MangaQuery()),
                         TopLevelObject(MetaQuery()),
                         TopLevelObject(SettingsQuery()),
                         TopLevelObject(SourceQuery()),
+                        TopLevelObject(StorageQuery()),
                         TopLevelObject(SyncQuery()),
                         TopLevelObject(TrackQuery()),
                         TopLevelObject(UpdateQuery()),
@@ -143,6 +148,7 @@ object GraphQLSchemaProvider {
                         TopLevelObject(SettingsMutation()),
                         TopLevelObject(SyncMutation()),
                         TopLevelObject(SourceMutation()),
+                        TopLevelObject(StorageMutation()),
                         TopLevelObject(TrackMutation()),
                         TopLevelObject(UpdateMutation()),
                         TopLevelObject(UserMutation()),

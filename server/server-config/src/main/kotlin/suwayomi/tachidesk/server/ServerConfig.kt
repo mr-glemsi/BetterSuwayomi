@@ -1158,6 +1158,34 @@ class ServerConfig(
         minLength = 1
     )
 
+    val pageCacheMaxSizeMb: MutableStateFlow<Int> by IntSetting(
+        protoNumber = 101,
+        group = SettingGroup.MISC,
+        privacySafe = true,
+        defaultValue = 512,
+        min = 0,
+        max = 16384,
+        description = "Maximum size in MB for the temporary online page cache (0 = unlimited)",
+    )
+
+    val pageCacheMaxAgeDays: MutableStateFlow<Int> by IntSetting(
+        protoNumber = 102,
+        group = SettingGroup.MISC,
+        privacySafe = true,
+        defaultValue = 7,
+        min = 0,
+        max = 365,
+        description = "Delete cached online pages older than this many days (0 = never)",
+    )
+
+    val streamOnlinePagesInMemory: MutableStateFlow<Boolean> by BooleanSetting(
+        protoNumber = 103,
+        group = SettingGroup.MISC,
+        privacySafe = true,
+        defaultValue = false,
+        description = "Keep online-read pages in a bounded RAM cache instead of writing them to disk",
+    )
+
     /** ****************************************************************** **/
     /**                                                                    **/
     /**                          Renamed settings                          **/

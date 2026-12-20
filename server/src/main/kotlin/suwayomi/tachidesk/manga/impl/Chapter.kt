@@ -915,6 +915,10 @@ object Chapter {
                         it[ChapterTable.isDownloaded] = false
                     }
 
+                    deletedChapters.forEach { (_, chapterId) ->
+                        Page.invalidateChapterCache(chapterId)
+                    }
+
                     deletedChapters.map { it.second }
                 }
             }

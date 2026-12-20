@@ -54,8 +54,12 @@ class FolderProvider(
         val chapterDir = getChapterDownloadPath(mangaId, chapterId)
         val folder = File(chapterDir)
 
-        val cacheChapterDir = getChapterCachePath(mangaId, chapterId)
-        File(cacheChapterDir).copyRecursively(folder, true)
+        val cacheChapterDir = File(getChapterCachePath(mangaId, chapterId))
+        if (cacheChapterDir.exists() && cacheChapterDir.isDirectory) {
+            cacheChapterDir.copyRecursively(folder, true)
+            cacheChapterDir.deleteRecursively()
+            FileDeletionHelper.cleanupParentFoldersFor(cacheChapterDir, applicationDirs.tempMangaCacheRoot)
+        }
     }
 
     override suspend fun delete(): Boolean {
