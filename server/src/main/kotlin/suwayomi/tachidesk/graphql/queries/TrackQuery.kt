@@ -42,7 +42,9 @@ import suwayomi.tachidesk.graphql.types.TrackSearchType
 import suwayomi.tachidesk.graphql.types.TrackerNodeList
 import suwayomi.tachidesk.graphql.types.TrackerRefreshStatus
 import suwayomi.tachidesk.graphql.types.TrackerType
+import suwayomi.tachidesk.graphql.types.TrackerUserListEntryType
 import suwayomi.tachidesk.manga.impl.track.TrackerRefresh
+import suwayomi.tachidesk.manga.impl.track.TrackerUserListService
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
 import suwayomi.tachidesk.manga.model.table.insertAll
@@ -539,6 +541,33 @@ class TrackQuery {
                 tracker.search(userId, input.query).insertAll().map {
                     TrackSearchType(it)
                 },
+            )
+        }
+
+    data class TrackerUserListInput(
+        val trackerId: Int,
+        val forceRefresh: Boolean? = null,
+    )
+
+    data class TrackerUserListPayload(
+        val entries: List<TrackerUserListEntryType>,
+    )
+
+    @RequireAuth
+    fun trackerUserList(
+        @GraphQLIgnore
+        userId: Int,
+        input: TrackerUserListInput,
+    ): CompletableFuture<TrackerUserListPayload> =
+        future {
+            val entries =
+                TrackerUserListService.getUserList(
+                    userId = userId,
+                    trackerId = input.trackerId,
+                    forceRefresh = input.forceRefresh == true,
+                )
+            TrackerUserListPayload(
+                entries.map { TrackerUserListEntryType(it) },
             )
         }
 }

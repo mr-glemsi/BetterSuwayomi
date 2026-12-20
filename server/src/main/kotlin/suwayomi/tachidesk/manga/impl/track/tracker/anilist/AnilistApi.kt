@@ -21,6 +21,8 @@ import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALCurrentUserResu
 import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALOAuth
 import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALSearchResult
 import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALUserListMangaQueryResult
+import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALUserMangaListEntry
+import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALUserMangaListResult
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackSearch
 import uy.kohesive.injekt.injectLazy
@@ -294,6 +296,87 @@ class AnilistApi(
         track: Track,
         userId: Int,
     ): Track = findLibManga(track, userId) ?: throw Exception("Could not find manga")
+
+    suspend fun getUserMangaList(alUserId: Int): List<ALUserMangaListEntry> =
+        withIOContext {
+            val query =
+                """
+            |query (${'$'}userId: Int!) {
+                |MediaListCollection(userId: ${'$'}userId, type: MANGA) {
+                    |lists {
+                        |name
+                        |isCustomList
+                        |entries {
+                            |id
+                            |status
+                            |scoreRaw: score(format: POINT_100)
+                            |progress
+                            |private
+                            |updatedAt
+                            |startedAt {
+                                |year
+                                |month
+                                |day
+                            |}
+                            |completedAt {
+                                |year
+                                |month
+                                |day
+                            |}
+                            |media {
+                                |id
+                                |title {
+                                    |userPreferred
+                                |}
+                                |coverImage {
+                                    |large
+                                |}
+                                |format
+                                |countryOfOrigin
+                                |status
+                                |chapters
+                                |averageScore
+                                |genres
+                                |siteUrl
+                            |}
+                        |}
+                    |}
+                |}
+            |}
+            |
+                """.trimMargin()
+            val payload =
+                buildJsonObject {
+                    put("query", query)
+                    putJsonObject("variables") {
+                        put("userId", alUserId)
+                    }
+                }
+            val collection =
+                with(json) {
+                    authClient
+                        .newCall(
+                            POST(
+                                API_URL,
+                                body = payload.toString().toRequestBody(jsonMime),
+                            ),
+                        ).awaitSuccess()
+                        .parseAs<ALUserMangaListResult>()
+                        .data
+                        ?.mediaListCollection
+                } ?: return@withIOContext emptyList()
+
+            val byMediaId = LinkedHashMap<Long, ALUserMangaListEntry>()
+            // Process non-custom lists first so default list entries win on deduplication.
+            collection.lists
+                .sortedBy { if (it.isCustomList) 1 else 0 }
+                .forEach { group ->
+                    group.entries.forEach { entry ->
+                        byMediaId.putIfAbsent(entry.media.id, entry)
+                    }
+                }
+            byMediaId.values.toList()
+        }
 
     fun createOAuth(token: String): ALOAuth = ALOAuth(token, "Bearer", System.currentTimeMillis() + 31536000000, 31536000000)
 

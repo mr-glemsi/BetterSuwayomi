@@ -9,13 +9,16 @@ import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.copyTo
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.toTrackSearch
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackSearch
+import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackerUserListEntry
+import suwayomi.tachidesk.manga.impl.track.tracker.model.UserListTracker
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.hours
 
 class MangaUpdates(
     id: Int,
 ) : Tracker(id, "MangaUpdates"),
-    DeletableTracker {
+    DeletableTracker,
+    UserListTracker {
     companion object {
         const val READING_LIST = 0
         const val WISH_LIST = 1
@@ -135,6 +138,8 @@ class MangaUpdates(
             .map {
                 it.toTrackSearch(id)
             }
+
+    override suspend fun fetchUserMangaList(userId: Int): List<TrackerUserListEntry> = api(userId).getUserMangaList()
 
     override suspend fun refresh(
         userId: Int,

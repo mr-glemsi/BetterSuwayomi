@@ -16,7 +16,10 @@ import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
+import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.MangaUpdates.Companion.COMPLETE_LIST
+import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.MangaUpdates.Companion.ON_HOLD_LIST
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.MangaUpdates.Companion.READING_LIST
+import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.MangaUpdates.Companion.UNFINISHED_LIST
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.MangaUpdates.Companion.WISH_LIST
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MUContext
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MUListItem
@@ -24,7 +27,9 @@ import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MULoginRespo
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MURating
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MURecord
 import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MUSearchResult
+import suwayomi.tachidesk.manga.impl.track.tracker.mangaupdates.dto.MUUserListSearchResponse
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
+import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackerUserListEntry
 import uy.kohesive.injekt.injectLazy
 
 class MangaUpdatesApi(
@@ -153,6 +158,47 @@ class MangaUpdatesApi(
                     DELETE(url = "$BASE_URL/v1/series/${track.remote_id}/rating"),
                 ).awaitSuccess()
         }
+    }
+
+    suspend fun getUserMangaList(): List<TrackerUserListEntry> {
+        val listIds = listOf(READING_LIST, COMPLETE_LIST, ON_HOLD_LIST, UNFINISHED_LIST, WISH_LIST)
+        val entries = mutableListOf<TrackerUserListEntry>()
+        val perPage = 100
+
+        for (listId in listIds) {
+            var page = 1
+            while (page <= 10) {
+                val response =
+                    try {
+                        val body =
+                            buildJsonObject {
+                                put("page", page)
+                                put("perpage", perPage)
+                            }
+                        with(json) {
+                            authClient
+                                .newCall(
+                                    POST(
+                                        url = "$BASE_URL/v1/lists/$listId/search",
+                                        body = body.toString().toRequestBody(CONTENT_TYPE),
+                                    ),
+                                ).awaitSuccess()
+                                .parseAs<MUUserListSearchResponse>()
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+
+                val mapped = response.results.mapNotNull { it.toTrackerUserListEntry(listId) }
+                entries.addAll(mapped)
+
+                if (response.results.size < perPage || page * perPage >= response.totalHits) {
+                    break
+                }
+                page++
+            }
+        }
+        return entries
     }
 
     suspend fun search(query: String): List<MURecord> {

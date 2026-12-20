@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.network.jsonMime
 import eu.kanade.tachiyomi.network.parseAs
 import eu.kanade.tachiyomi.util.lang.withIOContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -25,8 +26,10 @@ import suwayomi.tachidesk.manga.impl.track.tracker.kitsu.dto.KitsuAlgoliaSearchR
 import suwayomi.tachidesk.manga.impl.track.tracker.kitsu.dto.KitsuCurrentUserResult
 import suwayomi.tachidesk.manga.impl.track.tracker.kitsu.dto.KitsuListSearchResult
 import suwayomi.tachidesk.manga.impl.track.tracker.kitsu.dto.KitsuSearchResult
+import suwayomi.tachidesk.manga.impl.track.tracker.kitsu.dto.parseKitsuUserMangaListPage
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackSearch
+import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackerUserListEntry
 import uy.kohesive.injekt.injectLazy
 import java.net.URLEncoder
 
@@ -224,6 +227,35 @@ class KitsuApi(
                         }
                     }
             }
+        }
+
+    suspend fun getUserMangaList(kitsuUserId: String): List<TrackerUserListEntry> =
+        withIOContext {
+            val allEntries = mutableListOf<TrackerUserListEntry>()
+            var nextUrl: String? =
+                "${BASE_URL}library-entries"
+                    .toUri()
+                    .buildUpon()
+                    .encodedQuery("filter[userId]=$kitsuUserId&filter[kind]=manga&page[limit]=500&page[offset]=0")
+                    .appendQueryParameter("include", "manga,manga.categories")
+                    .build()
+                    .toString()
+
+            var pageCount = 0
+            with(json) {
+                while (!nextUrl.isNullOrBlank() && pageCount < 20) {
+                    val root =
+                        authClient
+                            .newCall(GET(nextUrl))
+                            .awaitSuccess()
+                            .parseAs<JsonObject>()
+                    val (pageEntries, next) = parseKitsuUserMangaListPage(root)
+                    allEntries.addAll(pageEntries)
+                    nextUrl = next
+                    pageCount++
+                }
+            }
+            allEntries
         }
 
     suspend fun login(

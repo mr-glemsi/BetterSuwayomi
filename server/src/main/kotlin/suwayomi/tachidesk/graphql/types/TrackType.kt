@@ -11,8 +11,10 @@ import suwayomi.tachidesk.graphql.server.primitives.PageInfo
 import suwayomi.tachidesk.graphql.server.primitives.getNodeListFromDataLoaders
 import suwayomi.tachidesk.graphql.types.TrackRecordNodeList.Companion.toNodeList
 import suwayomi.tachidesk.manga.impl.track.Track
+import suwayomi.tachidesk.manga.impl.track.TrackerUserListService
 import suwayomi.tachidesk.manga.impl.track.tracker.DeletableTracker
 import suwayomi.tachidesk.manga.impl.track.tracker.Tracker
+import suwayomi.tachidesk.manga.impl.track.tracker.model.UserListTracker
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
 import suwayomi.tachidesk.manga.model.table.TrackSearchTable
 import java.util.concurrent.CompletableFuture
@@ -26,6 +28,7 @@ class TrackerType(
     val supportsTrackDeletion: Boolean,
     val supportsReadingDates: Boolean,
     val supportsPrivateTracking: Boolean,
+    val supportsUserList: Boolean,
 ) : Node {
     constructor(tracker: Tracker, userId: Int) : this(
         tracker.isLoggedIn(userId),
@@ -45,6 +48,7 @@ class TrackerType(
         tracker is DeletableTracker,
         tracker.supportsReadingDates,
         tracker.supportsPrivateTracking,
+        tracker is UserListTracker,
     )
 
     fun statuses(dataFetchingEnvironment: DataFetchingEnvironment): CompletableFuture<List<TrackStatusType>> =
@@ -70,6 +74,58 @@ class TrackStatusType(
     val value: Int,
     val name: String,
 )
+
+class TrackerUserListEntryType(
+    val trackerId: Int,
+    val remoteId: Long,
+    val libraryId: Long?,
+    val title: String,
+    val coverUrl: String,
+    val trackingUrl: String,
+    val status: Int,
+    val score: Double,
+    val displayScore: String,
+    val normalizedUserScore: Double?,
+    val communityScore: Double?,
+    val lastChapterRead: Double,
+    val totalChapters: Int,
+    val publishingStatus: String,
+    val format: String,
+    val genres: List<String>,
+    val updatedAt: Long,
+    val startDate: Long,
+    val finishDate: Long,
+    val private: Boolean,
+    val localMangaId: Int?,
+    val localTrackRecordId: Int?,
+    val inLibrary: Boolean,
+) {
+    constructor(enriched: TrackerUserListService.EnrichedTrackerUserListEntry) : this(
+        trackerId = enriched.entry.trackerId,
+        remoteId = enriched.entry.remoteId,
+        libraryId = enriched.entry.libraryId,
+        title = enriched.entry.title,
+        coverUrl = enriched.entry.coverUrl,
+        trackingUrl = enriched.entry.trackingUrl,
+        status = enriched.entry.status,
+        score = enriched.entry.score,
+        displayScore = enriched.entry.displayScore,
+        normalizedUserScore = enriched.entry.normalizedUserScore,
+        communityScore = enriched.entry.communityScore,
+        lastChapterRead = enriched.entry.lastChapterRead,
+        totalChapters = enriched.entry.totalChapters,
+        publishingStatus = enriched.entry.publishingStatus,
+        format = enriched.entry.format,
+        genres = enriched.entry.genres,
+        updatedAt = enriched.entry.updatedAt,
+        startDate = enriched.entry.startDate,
+        finishDate = enriched.entry.finishDate,
+        private = enriched.entry.private,
+        localMangaId = enriched.localMangaId,
+        localTrackRecordId = enriched.localTrackRecordId,
+        inLibrary = enriched.inLibrary,
+    )
+}
 
 class TrackRecordType(
     val id: Int,

@@ -8,6 +8,8 @@ import suwayomi.tachidesk.manga.impl.track.tracker.DeletableTracker
 import suwayomi.tachidesk.manga.impl.track.tracker.Tracker
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackSearch
+import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackerUserListEntry
+import suwayomi.tachidesk.manga.impl.track.tracker.model.UserListTracker
 import uy.kohesive.injekt.injectLazy
 import java.text.DecimalFormat
 import java.util.concurrent.ConcurrentHashMap
@@ -16,7 +18,8 @@ import kotlin.time.Duration.Companion.hours
 class Kitsu(
     id: Int,
 ) : Tracker(id, "Kitsu"),
-    DeletableTracker {
+    DeletableTracker,
+    UserListTracker {
     companion object {
         const val READING = 1
         const val COMPLETED = 2
@@ -148,6 +151,14 @@ class Kitsu(
         userId: Int,
         query: String,
     ): List<TrackSearch> = api(userId).search(query)
+
+    override suspend fun fetchUserMangaList(userId: Int): List<TrackerUserListEntry> =
+        api(userId)
+            .getUserMangaList(getUserId(userId))
+            .map { entry ->
+                val temp = Track.create(id).apply { score = entry.score }
+                entry.copy(displayScore = displayScore(userId, temp))
+            }
 
     override suspend fun refresh(
         userId: Int,

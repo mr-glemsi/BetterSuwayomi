@@ -9,6 +9,8 @@ import suwayomi.tachidesk.manga.impl.track.tracker.Tracker
 import suwayomi.tachidesk.manga.impl.track.tracker.extractToken
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackSearch
+import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackerUserListEntry
+import suwayomi.tachidesk.manga.impl.track.tracker.model.UserListTracker
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALOAuth
 import uy.kohesive.injekt.injectLazy
 import java.io.IOException
@@ -18,7 +20,8 @@ import kotlin.time.Duration.Companion.hours
 class MyAnimeList(
     id: Int,
 ) : Tracker(id, "MyAnimeList"),
-    DeletableTracker {
+    DeletableTracker,
+    UserListTracker {
     companion object {
         const val READING = 1
         const val COMPLETED = 2
@@ -159,6 +162,11 @@ class MyAnimeList(
 
         return api(userId).search(query)
     }
+
+    override suspend fun fetchUserMangaList(userId: Int): List<TrackerUserListEntry> =
+        api(userId)
+            .getUserMangaList()
+            .mapNotNull { it.toTrackerUserListEntry() }
 
     override suspend fun refresh(
         userId: Int,

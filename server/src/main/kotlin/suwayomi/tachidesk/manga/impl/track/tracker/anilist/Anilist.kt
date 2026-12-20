@@ -10,6 +10,8 @@ import suwayomi.tachidesk.manga.impl.track.tracker.anilist.dto.ALOAuth
 import suwayomi.tachidesk.manga.impl.track.tracker.extractToken
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
 import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackSearch
+import suwayomi.tachidesk.manga.impl.track.tracker.model.TrackerUserListEntry
+import suwayomi.tachidesk.manga.impl.track.tracker.model.UserListTracker
 import uy.kohesive.injekt.injectLazy
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -18,7 +20,8 @@ import kotlin.time.Duration.Companion.hours
 class Anilist(
     id: Int,
 ) : Tracker(id, "AniList"),
-    DeletableTracker {
+    DeletableTracker,
+    UserListTracker {
     companion object {
         const val READING = 1
         const val COMPLETED = 2
@@ -245,6 +248,38 @@ class Anilist(
         userId: Int,
         query: String,
     ): List<TrackSearch> = api(userId).search(query)
+
+    override suspend fun fetchUserMangaList(userId: Int): List<TrackerUserListEntry> {
+        val currentScoreType = trackPreferences.getScoreType(userId, this)
+        var alUserId = getUsername(userId).toIntOrNull()
+        if (alUserId == null || currentScoreType.isNullOrBlank()) {
+            val (fetchedUserId, fetchedScoreType) = api(userId).getCurrentUser()
+            if (alUserId == null) {
+                alUserId = fetchedUserId
+                saveCredentials(userId, fetchedUserId.toString(), getPassword(userId))
+            }
+            if (fetchedScoreType.isNotBlank()) {
+                trackPreferences.setScoreType(userId, this, fetchedScoreType)
+            }
+        }
+        val resolvedUserId =
+            requireNotNull(alUserId) {
+                "Could not resolve AniList user ID"
+            }
+        val entries = api(userId).getUserMangaList(resolvedUserId)
+        val scoreType = trackPreferences.getScoreType(userId, this).takeUnless { it.isNullOrBlank() } ?: POINT_100
+        return entries.mapNotNull { raw ->
+            raw.toTrackerUserListEntry { rawScore ->
+                val temp = Track.create(id).apply { score = rawScore }
+                try {
+                    displayScore(userId, temp)
+                } catch (_: Exception) {
+                    trackPreferences.setScoreType(userId, this, scoreType)
+                    temp.score.toInt().toString()
+                }
+            }
+        }
+    }
 
     override suspend fun refresh(
         userId: Int,

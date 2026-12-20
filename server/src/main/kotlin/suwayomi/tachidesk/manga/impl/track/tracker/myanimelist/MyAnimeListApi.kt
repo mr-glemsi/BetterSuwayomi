@@ -26,6 +26,8 @@ import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALManga
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALOAuth
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALSearchResult
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALUser
+import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALUserMangaListItem
+import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALUserMangaListResult
 import suwayomi.tachidesk.manga.impl.track.tracker.myanimelist.dto.MALUserSearchResult
 import uy.kohesive.injekt.injectLazy
 import java.text.SimpleDateFormat
@@ -136,7 +138,7 @@ class MyAnimeListApi(
                     .Builder()
                     .add("status", track.toMyAnimeListStatus() ?: "reading")
                     .add("is_rereading", (track.status == MyAnimeList.REREADING).toString())
-                    .add("score", track.score.toString())
+                    .add("score", track.score.toInt().toString())
                     .add("num_chapters_read", track.last_chapter_read.toInt().toString())
             convertToIsoDate(track.started_reading_date)?.let {
                 formBodyBuilder.add("start_date", it)
@@ -208,6 +210,37 @@ class MyAnimeListApi(
             } else {
                 matches
             }
+        }
+
+    suspend fun getUserMangaList(): List<MALUserMangaListItem> =
+        withIOContext {
+            val allItems = mutableListOf<MALUserMangaListItem>()
+            var nextUrl: String? =
+                "$BASE_API_URL/users/@me/mangalist"
+                    .toUri()
+                    .buildUpon()
+                    .appendQueryParameter(
+                        "fields",
+                        "list_status{status,score,num_chapters_read,is_rereading,updated_at,start_date,finish_date},num_chapters,main_picture,mean,media_type,status,genres",
+                    ).appendQueryParameter("limit", "1000")
+                    .appendQueryParameter("nsfw", "true")
+                    .build()
+                    .toString()
+
+            var pageCount = 0
+            with(json) {
+                while (!nextUrl.isNullOrBlank() && pageCount < 20) {
+                    val result =
+                        authClient
+                            .newCall(GET(nextUrl))
+                            .awaitSuccess()
+                            .parseAs<MALUserMangaListResult>()
+                    allItems.addAll(result.data)
+                    nextUrl = result.paging.next
+                    pageCount++
+                }
+            }
+            allItems
         }
 
     private suspend fun getListPage(offset: Int): MALUserSearchResult =

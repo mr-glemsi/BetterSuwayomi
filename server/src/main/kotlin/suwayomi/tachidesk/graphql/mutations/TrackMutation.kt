@@ -13,8 +13,10 @@ import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.types.TrackRecordType
 import suwayomi.tachidesk.graphql.types.TrackerRefreshStatus
 import suwayomi.tachidesk.graphql.types.TrackerType
+import suwayomi.tachidesk.graphql.types.TrackerUserListEntryType
 import suwayomi.tachidesk.manga.impl.track.Track
 import suwayomi.tachidesk.manga.impl.track.TrackerRefresh
+import suwayomi.tachidesk.manga.impl.track.TrackerUserListService
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.model.table.TrackRecordTable
 import suwayomi.tachidesk.server.JavalinSetup.future
@@ -378,6 +380,91 @@ class TrackMutation {
             UpdateTrackPayload(
                 input.clientMutationId,
                 trackRecord?.let { TrackRecordType(it) },
+            )
+        }
+
+    data class UpdateTrackerUserListEntryInput(
+        val clientMutationId: String? = null,
+        val trackerId: Int,
+        val remoteId: Long,
+        val libraryId: Long? = null,
+        val status: Int? = null,
+        val lastChapterRead: Double? = null,
+        val scoreString: String? = null,
+        val startDate: Long? = null,
+        val finishDate: Long? = null,
+        val private: Boolean? = null,
+    )
+
+    data class UpdateTrackerUserListEntryPayload(
+        val clientMutationId: String?,
+        val entry: TrackerUserListEntryType,
+    )
+
+    @RequireAuth
+    fun updateTrackerUserListEntry(
+        @GraphQLIgnore
+        userId: Int,
+        input: UpdateTrackerUserListEntryInput,
+    ): CompletableFuture<UpdateTrackerUserListEntryPayload> =
+        future {
+            val updated =
+                TrackerUserListService.updateEntry(
+                    userId = userId,
+                    input =
+                        TrackerUserListService.UpdateEntryInput(
+                            trackerId = input.trackerId,
+                            remoteId = input.remoteId,
+                            libraryId = input.libraryId,
+                            status = input.status,
+                            lastChapterRead = input.lastChapterRead,
+                            scoreString = input.scoreString,
+                            startDate = input.startDate,
+                            finishDate = input.finishDate,
+                            private = input.private,
+                        ),
+                )
+            UpdateTrackerUserListEntryPayload(
+                clientMutationId = input.clientMutationId,
+                entry = TrackerUserListEntryType(updated),
+            )
+        }
+
+    data class DeleteTrackerUserListEntryInput(
+        val clientMutationId: String? = null,
+        val trackerId: Int,
+        val remoteId: Long,
+        val libraryId: Long? = null,
+        val unbindLocal: Boolean? = null,
+    )
+
+    data class DeleteTrackerUserListEntryPayload(
+        val clientMutationId: String?,
+        val deleted: Boolean,
+        val trackerId: Int,
+        val remoteId: Long,
+    )
+
+    @RequireAuth
+    fun deleteTrackerUserListEntry(
+        @GraphQLIgnore
+        userId: Int,
+        input: DeleteTrackerUserListEntryInput,
+    ): CompletableFuture<DeleteTrackerUserListEntryPayload> =
+        future {
+            val deleted =
+                TrackerUserListService.deleteEntry(
+                    userId = userId,
+                    trackerId = input.trackerId,
+                    remoteId = input.remoteId,
+                    libraryId = input.libraryId,
+                    unbindLocal = input.unbindLocal ?: true,
+                )
+            DeleteTrackerUserListEntryPayload(
+                clientMutationId = input.clientMutationId,
+                deleted = deleted,
+                trackerId = input.trackerId,
+                remoteId = input.remoteId,
             )
         }
 }
