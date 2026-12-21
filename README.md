@@ -11,9 +11,10 @@
 
 ### Local AI Upscaling & Manga Colorization
 
-- **AI Upscaling (2x)** — Sharpen low-resolution manga and webtoons locally on your GPU with on-demand models (IllustrationJaNai V3 and Waifu2x), fast batch processing, and full tall-strip support.
+- **AI Upscaling (2x)** — Sharpen low-resolution manga and webtoons locally on your GPU with on-demand models (IllustrationJaNai V3, Waifu2x, and AnimeSharp V3), fast batch processing, and full tall-strip support.
+- **Halo-Free Adaptive Sharpness** — Instant GPU edge sharpening (`Low`, `Medium`, `High`) for crisp line art even at 100% zoom, standalone or layered on top of AI Upscale.
 - **Server-Side AI Manga Colorization** — Colorize black-and-white manga locally on your GPU with 4 on-demand models (including cover-referenced character color consistency) that automatically skip already-colored pages and work identically in every browser.
-- **AI Hub & Hardware Profiler** — Dedicated **Settings → AI** page that checks your GPU/VRAM compatibility before downloading any model, lets you benchmark models, configure lookahead buffers, and protect against GPU overload.
+- **AI Hub & Hardware Profiler** — Dedicated **Settings → AI** page that checks your GPU/VRAM compatibility before downloading any model, lets you benchmark models, toggle which installed models appear in the reader sidebar, configure lookahead buffers, and protect against GPU overload.
 - **Live Reader AI Indicators** — Separate bottom-left progress bars for upscaling and colorization, plus clean 2px status lines above the reader progress bar showing which pages are ready or processing.
 
 <br>
@@ -56,9 +57,9 @@ Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-gl
 
 | Package | Description |
 | --- | --- |
-| **`BetterSuwayomi-v1.0.8-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
-| **`BetterSuwayomi-v1.0.8-win-x64.zip`** | Windows portable archive (requires Java 21+). |
-| **`BetterSuwayomi-Server-v1.0.8.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.0.8.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
+| **`BetterSuwayomi-v1.0.9-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
+| **`BetterSuwayomi-v1.0.9-win-x64.zip`** | Windows portable archive (requires Java 21+). |
+| **`BetterSuwayomi-Server-v1.0.9.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.0.9.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
 
 ---
 

@@ -130,10 +130,10 @@ class StorageAndHealthTest {
     }
 
     @Test
-    fun `ai catalog exposes 4 upscale and 4 colorize models with hardware compatibility classification`() {
+    fun `ai catalog exposes 5 upscale and 4 colorize models with hardware compatibility classification`() {
         val upscaleModels = AiUpscaleService.CATALOG.filter { it.kind == AiModelKind.UPSCALE }
         val colorizeModels = AiUpscaleService.CATALOG.filter { it.kind == AiModelKind.COLORIZE }
-        assertEquals(4, upscaleModels.size)
+        assertEquals(5, upscaleModels.size)
         assertEquals(4, colorizeModels.size)
 
         val rtx4060 =

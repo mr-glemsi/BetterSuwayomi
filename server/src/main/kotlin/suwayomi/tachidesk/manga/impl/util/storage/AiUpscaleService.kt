@@ -181,6 +181,7 @@ object AiUpscaleService {
     const val MODEL_WAIFU2X_CUNET_2X = "waifu2x-cunet-2x"
     const val MODEL_JANAI_V3_FDAT_DENOISE_2X = "janai-v3-fdat-denoise-2x"
     const val MODEL_JANAI_V3_FDAT_DETAIL_2X = "janai-v3-fdat-detail-2x"
+    const val MODEL_ANIMESHARP_V3_2X = "animesharp-v3-2x"
     const val MODEL_REALCUGAN_2X = "realcugan-2x"
 
     const val MODEL_MANGA_COLOR_V2_INT8 = "manga-color-v2-int8"
@@ -193,6 +194,8 @@ object AiUpscaleService {
     private const val JANAI_SPAN_ONNX = "2x_IllustrationJaNai_V3denoise_SPAN_S_30k_fp16_1x3xHxW_dyn-HW_strong_fp16_op23.onnx"
     private const val JANAI_FDAT_DENOISE_ONNX = "2x_IllustrationJaNai_V3denoise_FDAT_M_unshuffle_30k_fp16_1x3xHxW_dyn-HW_strong_bf16_op22.onnx"
     private const val JANAI_FDAT_DETAIL_ONNX = "2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16_1x3xHxW_dyn-HW_strong_bf16_op20.onnx"
+    private const val ANIMESHARP_V3_ONNX = "2x-AnimeSharpV3-fp16.onnx"
+    private const val ANIMESHARP_V3_URL = "https://huggingface.co/Kim2091/AnimeSharpV3/resolve/main/2x-AnimeSharpV3-fp16.onnx"
 
     private const val REALCUGAN_TAG = "20220728"
     private const val WAIFU2X_TAG = "20250915"
@@ -216,16 +219,17 @@ object AiUpscaleService {
     private const val MAX_CONCURRENT_GPU_JOBS = 1
     private const val PROCESS_TIMEOUT_2X_MS = 22_000L
     private const val PROCESS_TIMEOUT_4X_MS = 16_000L
-    private const val BATCH_TIMEOUT_MS = 32_000L
+    private const val BATCH_TIMEOUT_MS = 45_000L
     private const val SINGLE_PAGE_OVERLOAD_MS = 14_000L
     private const val SLOW_PAGE_WARN_MS = 11_000L
     private const val MAX_WEBP_OUTPUT_DIM = 16_000
-    private const val SKIP_WIDTH_THRESHOLD = 2400
+    private const val SKIP_WIDTH_THRESHOLD = 3000
     private const val SKIP_4X_WIDTH_THRESHOLD = 1600
     private const val SKIP_4X_HEIGHT_THRESHOLD = 3500
     private const val TALL_STRIP_HEIGHT_THRESHOLD = 3200
-    private const val MAX_BATCH_STRIP_HEIGHT = 3000
-    private const val MAX_BATCH_MEGAPIXELS = 4_000_000L
+    private const val MAX_BATCH_STRIP_HEIGHT = 6000
+    private const val MAX_BATCH_MEGAPIXELS = 6_000_000L
+    private const val MAX_BATCH_TOTAL_MEGAPIXELS = 24_000_000L
     private const val MAX_UPSCALE_CACHE_BYTES = 256L * 1024L * 1024L
     private const val MAX_UPSCALE_RAM_CACHE_BYTES = 128L * 1024L * 1024L
     private const val MAX_BATCH_SIZE = 10
@@ -302,6 +306,24 @@ object AiUpscaleService {
                 realEsrganModelName = JANAI_FDAT_DETAIL_ONNX,
                 license = "GPL-3.0",
                 description = "High-detail 2025 FDAT-M Transformer — preserves maximum hair, fabric, and artwork texture on clean manhwa & covers.",
+            ),
+            AiModelSpec(
+                id = MODEL_ANIMESHARP_V3_2X,
+                name = "AnimeSharp V3 2x (Ultra Crisp)",
+                kind = AiModelKind.UPSCALE,
+                runtime = AiModelRuntime.VULKAN_NATIVE,
+                speedTier = AiModelSpeedTier.QUALITY,
+                scaleFactor = 2,
+                supportsModes = false,
+                usesCoverReference = false,
+                downloadSizeMb = 32,
+                minVramMb = 3072,
+                recommendedVramMb = 4096,
+                engineDirName = "mangajanai",
+                executableBaseName = "mangajanai",
+                realEsrganModelName = ANIMESHARP_V3_ONNX,
+                license = "CC-BY-4.0",
+                description = "Aggressive 2x ESRGAN sharpener (Kim2091) — bold 4K-style crisp line art and strong deblur even on soft webtoon scans.",
             ),
             AiModelSpec(
                 id = MODEL_MANGA_COLOR_V2_INT8,
@@ -624,6 +646,7 @@ object AiUpscaleService {
                 "https://github.com/the-database/MangaJaNai/releases/download/$MANGAJANAI_MODELS_TAG/IllustrationJaNai_V3denoise_onnx.zip"
             MODEL_JANAI_V3_FDAT_DETAIL_2X ->
                 "https://github.com/the-database/MangaJaNai/releases/download/$MANGAJANAI_MODELS_TAG/IllustrationJaNai_V3detail_onnx.zip"
+            MODEL_ANIMESHARP_V3_2X -> ANIMESHARP_V3_URL
             else -> null
         }
 
@@ -1319,6 +1342,26 @@ object AiUpscaleService {
                 ?: throw IllegalStateException("Missing model download URL for ${spec.id}")
         val modelsDir = File(exe?.parentFile ?: targetDir, "models")
         modelsDir.mkdirs()
+
+        if (modelsUrl.endsWith(".onnx", ignoreCase = true)) {
+            val onnxName = spec.realEsrganModelName ?: File(modelsUrl).name
+            val outFile = File(modelsDir, onnxName)
+            val tmpFile = File(modelsDir, "$onnxName.tmp")
+            try {
+                downloadFileWithProgress(modelsUrl, tmpFile) { downloaded, total ->
+                    if (total > 0L) {
+                        val pct = 50 + ((downloaded * 48L) / total).toInt().coerceIn(0, 48)
+                        installStates[spec.id] = InstallState(installing = true, progress = pct, stage = "DOWNLOADING")
+                    }
+                }
+                Files.move(tmpFile.toPath(), outFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: Exception) {
+                tmpFile.delete()
+                throw e
+            }
+            return
+        }
+
         val modelZip = File(targetDir.parentFile, "${spec.id}-models.zip")
 
         try {
@@ -1934,11 +1977,20 @@ object AiUpscaleService {
 
                 val pagesToRun = mutableListOf<Int>()
                 var maxHeight = 0
+                var batchPixels = 0L
 
-                for ((pageIndex, pair) in claimedJobs) {
+                fun releaseClaim(pageIndex: Int) {
+                    val claimed = claimedJobs.remove(pageIndex) ?: return
+                    inFlightJobs.remove(claimed.first, claimed.second)
+                    if (!claimed.second.isCompleted) {
+                        claimed.second.complete(null)
+                    }
+                }
+
+                for ((pageIndex, _) in claimedJobs.toList()) {
                     val raw = runCatching { fetchRawPage(pageIndex) }.getOrNull()
                     if (raw == null) {
-                        pair.second.complete(null)
+                        releaseClaim(pageIndex)
                         continue
                     }
                     val (stream, mime) = raw
@@ -1953,17 +2005,20 @@ object AiUpscaleService {
                         inFile.outputStream().buffered().use { output -> input.copyTo(output) }
                     }
                     val dims = readImageDimensions(inFile)
+                    val pagePixels = if (dims != null) dims.first.toLong() * dims.second.toLong() else 1_500_000L
                     val tooTallForBatch =
                         dims != null &&
-                            (dims.second > MAX_BATCH_STRIP_HEIGHT || dims.first.toLong() * dims.second.toLong() > MAX_BATCH_MEGAPIXELS)
-                    if ((dims != null && dims.first >= SKIP_WIDTH_THRESHOLD) || tooTallForBatch) {
+                            (dims.second > MAX_BATCH_STRIP_HEIGHT || pagePixels > MAX_BATCH_MEGAPIXELS)
+                    val exceedsBatchBudget = pagesToRun.size >= 2 && (batchPixels + pagePixels) > MAX_BATCH_TOTAL_MEGAPIXELS
+                    if ((dims != null && dims.first >= SKIP_WIDTH_THRESHOLD) || tooTallForBatch || exceedsBatchBudget) {
                         inFile.delete()
-                        pair.second.complete(null)
+                        releaseClaim(pageIndex)
                         continue
                     }
                     if (dims != null && dims.second > maxHeight) {
                         maxHeight = dims.second
                     }
+                    batchPixels += pagePixels
                     pagesToRun.add(pageIndex)
                 }
 
@@ -2005,8 +2060,9 @@ object AiUpscaleService {
                             putRamCached(claimed.first, bytes, outMime)
                             claimed.second.complete(bytes to outMime)
                             processedCount += 1
-                        } else {
-                            claimed?.second?.complete(null)
+                        } else if (claimed != null) {
+                            inFlightJobs.remove(claimed.first, claimed.second)
+                            claimed.second.complete(null)
                         }
                     }
                 }
@@ -2046,28 +2102,34 @@ object AiUpscaleService {
             return AiUpscalePageResult(cachedBytes.inputStream(), cachedMime, "applied")
         }
 
-        val existingDeferred = inFlightJobs[jobKey]
-        if (existingDeferred != null) {
-            val existingResult = runCatching { existingDeferred.await() }.getOrNull()
-            if (existingResult != null && existingResult.first.isNotEmpty()) {
-                sourceStream.close()
-                return AiUpscalePageResult(existingResult.first.inputStream(), existingResult.second, "applied")
-            }
-            return AiUpscalePageResult(sourceStream, sourceMime, "failed")
-        }
-
-        val deferred = CompletableDeferred<Pair<ByteArray, String>?>()
-        val prev = inFlightJobs.putIfAbsent(jobKey, deferred)
-        if (prev != null) {
-            val existingResult = runCatching { prev.await() }.getOrNull()
-            if (existingResult != null && existingResult.first.isNotEmpty()) {
-                sourceStream.close()
-                return AiUpscalePageResult(existingResult.first.inputStream(), existingResult.second, "applied")
-            }
-            return AiUpscalePageResult(sourceStream, sourceMime, "failed")
-        }
-
         val expectedGen = cancelGeneration.get()
+        var claimedDeferred: CompletableDeferred<Pair<ByteArray, String>?>? = null
+        for (attempt in 0 until 2) {
+            val existingDeferred = inFlightJobs[jobKey]
+            if (existingDeferred != null) {
+                val existingResult = runCatching { existingDeferred.await() }.getOrNull()
+                if (existingResult != null && existingResult.first.isNotEmpty()) {
+                    sourceStream.close()
+                    return AiUpscalePageResult(existingResult.first.inputStream(), existingResult.second, "applied")
+                }
+                if (cancelGeneration.get() != expectedGen) {
+                    return AiUpscalePageResult(sourceStream, sourceMime, "failed")
+                }
+                getRamCached(jobKey)?.let { (cachedBytes, cachedMime) ->
+                    sourceStream.close()
+                    return AiUpscalePageResult(cachedBytes.inputStream(), cachedMime, "applied")
+                }
+                inFlightJobs.remove(jobKey, existingDeferred)
+            }
+
+            val candidate = CompletableDeferred<Pair<ByteArray, String>?>()
+            if (inFlightJobs.putIfAbsent(jobKey, candidate) == null) {
+                claimedDeferred = candidate
+                break
+            }
+        }
+        val deferred = claimedDeferred ?: return AiUpscalePageResult(sourceStream, sourceMime, "failed")
+
         val workDir = File(applicationDirs.tempRoot, "upscale-work-${UUID.randomUUID()}")
         var skipReason = false
         try {
@@ -2172,6 +2234,7 @@ object AiUpscaleService {
                     }
                 }
 
+            inFlightJobs.remove(jobKey, deferred)
             deferred.complete(resultPair)
 
             if (resultPair != null && resultPair.first.isNotEmpty()) {
@@ -2180,9 +2243,11 @@ object AiUpscaleService {
             val originalBytes = withContext(Dispatchers.IO) { inputFile.readBytes() }
             return AiUpscalePageResult(originalBytes.inputStream(), sourceMime, if (skipReason) "skipped" else "failed")
         } catch (overload: AiOverloadException) {
+            inFlightJobs.remove(jobKey, deferred)
             deferred.complete(null)
             throw overload
         } catch (e: Exception) {
+            inFlightJobs.remove(jobKey, deferred)
             deferred.complete(null)
             logger.warn(e) { "AI upscale error for $jobKey, falling back to original image" }
             val fallbackFile =
