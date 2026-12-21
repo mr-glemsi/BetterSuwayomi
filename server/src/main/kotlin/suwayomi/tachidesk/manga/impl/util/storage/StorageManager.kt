@@ -158,6 +158,7 @@ object StorageManager {
                             maxSizeMb = serverConfig.pageCacheMaxSizeMb.value,
                             maxAgeDays = serverConfig.pageCacheMaxAgeDays.value,
                         )
+                        AiUpscaleService.cleanupUpscaleCacheLru()
                     }.onFailure { e ->
                         logger.warn(e) { "Scheduled page cache cleanup failed" }
                     }
@@ -388,10 +389,11 @@ object StorageManager {
                         recentProtectMs = 0L,
                         deleteAllNonProtected = true,
                     )
+                val upscaleCleared = AiUpscaleService.clearCache()
                 ImageResponse.invalidatePathCache()
                 CacheCleanupResult(
-                    freedBytes = diskResult.freedBytes + memFreed,
-                    deletedFiles = diskResult.deletedFiles + memCount,
+                    freedBytes = diskResult.freedBytes + memFreed + upscaleCleared.freedBytes,
+                    deletedFiles = diskResult.deletedFiles + memCount + upscaleCleared.deletedFiles,
                     deletedDirectories = diskResult.deletedDirectories,
                 )
             }

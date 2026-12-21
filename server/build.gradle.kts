@@ -84,6 +84,9 @@ dependencies {
     implementation(libs.commonscompress)
     implementation(libs.junrar)
 
+    // Native ONNX Runtime for browser-independent server-side AI colorization (DirectML / CoreML / CPU)
+    implementation("com.microsoft.onnxruntime:onnxruntime:1.22.0")
+
     // AES/CBC/PKCS7Padding Cypher provider for zh.copymanga
     implementation(libs.bouncycastle)
 

@@ -10,6 +10,7 @@ package suwayomi.tachidesk.manga
 import io.javalin.apibuilder.ApiBuilder.get
 import io.javalin.apibuilder.ApiBuilder.head
 import io.javalin.apibuilder.ApiBuilder.path
+import io.javalin.apibuilder.ApiBuilder.post
 import suwayomi.tachidesk.manga.controller.ExtensionController
 import suwayomi.tachidesk.manga.controller.MangaController
 import suwayomi.tachidesk.manga.controller.TrackController
@@ -24,6 +25,14 @@ object MangaAPI {
             get("{mangaId}/thumbnail", MangaController.thumbnail)
 
             get("{mangaId}/chapter/{chapterIndex}/page/{index}", MangaController.pageRetrieve)
+            post("{mangaId}/chapter/{chapterIndex}/upscale-batch", MangaController.upscaleBatch)
+        }
+
+        path("ai") {
+            get("model/{modelId}/{fileName}", MangaController.aiModelAsset)
+            get("runtime/{fileName}", MangaController.aiRuntimeAsset)
+            post("cancel", MangaController.aiCancelJobs)
+            post("evict-chapter/{chapterId}", MangaController.aiEvictChapter)
         }
 
         path("chapter") {

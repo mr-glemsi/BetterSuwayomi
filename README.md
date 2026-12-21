@@ -3,31 +3,69 @@
 [![Latest Release](https://img.shields.io/github/v/release/mr-glemsi/BetterSuwayomi?label=download&color=ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)
 [![BetterSuwayomi WebUI](https://img.shields.io/badge/WebUI-BetterSuwayomi-ff7a1a)](https://github.com/mr-glemsi/BetterSuwayomi-WebUI)
 
-**BetterSuwayomi** is a fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), focused on discovery, Cloudflare & WebView reliability, tracker/extension workflows, and UI polish.
+**BetterSuwayomi** is an enhanced fork of [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) paired with [BetterSuwayomi WebUI](https://github.com/mr-glemsi/BetterSuwayomi-WebUI), built for smoother reading, local GPU AI tools, reliable Cloudflare & extension workflows, and cleaner library management.
 
-## What's New in BetterSuwayomi
+---
 
-- **Unified Discover Page & Smarter Search** — Single **Discover** feed with cross-source filters, grouped multi-source title picker, and improved **Global Search** matching.
-- **Built-In Cloudflare & WebView Improvements** — Dedicated **Cloudflare** scan & verification page, automatic same-domain multi-language grouping (`TR, EN, +8`), Client Hints + per-domain User-Agent pinning, built-in **WebView Ad/Popup/Alert Blocker** with per-site toggles, and WebView WebSocket auto-reconnect.
-- **Extensions Made Easier** — Pin **favorite extensions**, export/restore extension lists as **JSON**, one-click **Install missing extensions from library**, and inline **Install extension** right on `Source: Unknown` manga pages.
-- **Better Tracking & Community Ratings** — Combined library & tracker refresh dialog, opt-in setting to mark local chapters read up to tracker progress, persistent **Community Manga Ratings** (AniList / MyAnimeList / MangaUpdates) without requiring a linked tracker, and optional cover rating badges.
-- **Tracker Lists, Quick Import & Export** — Dedicated **Tracker Lists** sidebar page to browse, filter, sort, edit, remove, export, and quickly add & bind missing titles directly from installed sources.
-- **Library Health & Smart Migration** — Built-in **Library health & audit** tool to detect missing sources, stale or empty entries, and duplicate titles with one-click single or bulk migration.
-- **Smarter Library Filtering & Sorting** — Sort by **Community rating**, **My tracker score**, or **Reading progress**, and filter by **Genre** (`AND`/`OR`), **Language**, **Minimum rating**, and **Chapter count**.
-- **Reading, Themes & Localization** — Exact vertical scroll position resume for Webtoon/long-strip chapters, distant vertical page memory unloading, silent next-chapter prefetching, dash-separated subchapter parsing (`14-2` → `14.2`), **Clear History** without losing read status, estimated next-chapter indicator, **Ember Orange** theme, recalibrated contrast across all 14 themes, and full **Turkish** localization.
-- **Performance, Storage & Reliability** — Foreground user requests take priority over background updates/downloads on the same source, bounded online page cache with automatic cleanup, optional in-memory online page streaming, one-click online database compaction, faster page serving, and safe truncation of oversized backup metadata.
+## Features Added in BetterSuwayomi
+
+### Local AI Upscaling & Manga Colorization
+
+- **AI Upscaling (2x)** — Sharpen low-resolution manga and webtoons locally on your GPU with on-demand models (IllustrationJaNai V3 and Waifu2x), fast batch processing, and full tall-strip support.
+- **Server-Side AI Manga Colorization** — Colorize black-and-white manga locally on your GPU with 4 on-demand models (including cover-referenced character color consistency) that automatically skip already-colored pages and work identically in every browser.
+- **AI Hub & Hardware Profiler** — Dedicated **Settings → AI** page that checks your GPU/VRAM compatibility before downloading any model, lets you benchmark models, configure lookahead buffers, and protect against GPU overload.
+- **Live Reader AI Indicators** — Separate bottom-left progress bars for upscaling and colorization, plus clean 2px status lines above the reader progress bar showing which pages are ready or processing.
+
+<br>
+
+### Reader & Viewing
+
+- **Per-Manga & Per-Source Page Zoom** — Zoom from `50%` to `300%` (`Ctrl + Wheel`, `Ctrl + 0`, or sidebar controls), save defaults per source, and trim margins with one-click **Auto-Crop**.
+- **Smooth Long-Strip Reading** — Exact vertical scroll resume, distant page memory unloading, silent next-chapter prefetching, and dash-separated subchapter parsing (`14-2` → `14.2`).
+- **Cleaner History & Progress** — **Clear History** without losing read status, and estimated next-chapter release indicators.
+
+<br>
+
+### Discovery, Search & Cloudflare
+
+- **Unified Discover & Smarter Search** — Single **Discover** feed with cross-source filters, grouped multi-source title picker, and improved **Global Search** matching.
+- **Built-In Cloudflare Manager** — Dedicated scan & verification screen with automatic same-domain multi-language grouping (`TR, EN, +8`), Client Hints, and per-domain User-Agent pinning.
+- **WebView Ad & Popup Blocker** — Built-in ad, popup, and alert blocking with per-site toggles and automatic WebSocket reconnect.
+
+<br>
+
+### Library, Trackers & Extensions
+
+- **Library Health & Audit** — Detect missing sources, stale or empty entries, and duplicate titles with one-click single or bulk migration.
+- **Tracker Lists & Community Ratings** — Dedicated **Tracker Lists** page with quick source import, binding, editing, and export; persistent **Community Ratings** (AniList / MyAnimeList / MangaUpdates) and optional cover rating badges.
+- **Advanced Filtering & Sorting** — Sort by community rating, tracker score, or reading progress; filter by genre (`AND`/`OR`), language, minimum rating, and chapter count.
+- **Extension Workflows** — Pin favorite extensions, export/restore lists as JSON, install all missing library extensions in one click, and install missing extensions directly from `Source: Unknown` manga pages.
+
+<br>
+
+### Performance, Storage & Themes
+
+- **Faster & Lighter** — Foreground reader requests take priority over background tasks, bounded online page cache with auto-cleanup, optional in-memory online reading mode, and one-click online database compaction.
+- **Themes & Localization** — **Ember Orange** theme, contrast-calibrated styling across all 14 themes, and full **Turkish** localization.
+
+---
 
 ## Download
 
 Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-glemsi/BetterSuwayomi/releases/latest)**:
 
-- **`BetterSuwayomi-v1.0.7-win-x64.msi`** — Windows installer.
-- **`BetterSuwayomi-v1.0.7-win-x64.zip`** — Windows portable archive (requires Java 21+).
-- **`BetterSuwayomi-Server-v1.0.7.jar`** — Standalone JAR; pair with `BetterSuwayomi-WebUI-v1.0.7.zip` from **[BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest)** (`server.webUIFlavor = CUSTOM`).
+| Package | Description |
+| --- | --- |
+| **`BetterSuwayomi-v1.0.8-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
+| **`BetterSuwayomi-v1.0.8-win-x64.zip`** | Windows portable archive (requires Java 21+). |
+| **`BetterSuwayomi-Server-v1.0.8.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.0.8.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
 
 ---
 
-## Upstream Suwayomi-Server Documentation
+<details>
+<summary><strong>Upstream Suwayomi-Server Documentation, Credits & License</strong></summary>
+
+<br>
 
 > The section below is preserved from upstream [Suwayomi/Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) for technical reference, credits, and licensing.
 
@@ -279,3 +317,5 @@ Changes to both codebases is licensed under `MPL v. 2.0` as the rest of this pro
 ## Disclaimer
 
 The developer of this application does not have any affiliation with the content providers available.
+
+</details>

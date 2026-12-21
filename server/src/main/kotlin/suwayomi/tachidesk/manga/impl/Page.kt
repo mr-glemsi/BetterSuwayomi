@@ -25,6 +25,10 @@ import suwayomi.tachidesk.graphql.types.DownloadConversion
 import suwayomi.tachidesk.manga.impl.util.getChapterCachePath
 import suwayomi.tachidesk.manga.impl.util.source.GetSource.getSourceOrNull
 import suwayomi.tachidesk.manga.impl.util.source.SourceGate
+import suwayomi.tachidesk.manga.impl.util.storage.AiColorizeService
+import suwayomi.tachidesk.manga.impl.util.storage.AiColorizeStrength
+import suwayomi.tachidesk.manga.impl.util.storage.AiUpscaleMode
+import suwayomi.tachidesk.manga.impl.util.storage.AiUpscaleService
 import suwayomi.tachidesk.manga.impl.util.storage.ImageResponse.getImageResponse
 import suwayomi.tachidesk.manga.impl.util.storage.ImageUtil
 import suwayomi.tachidesk.manga.impl.util.storage.StorageManager
@@ -255,13 +259,66 @@ object Page {
         }
     }
 
-    suspend fun getPageImageServe(
+    suspend fun prewarmUpscaleBatch(
+        mangaId: Int,
+        chapterIndex: Int,
+        pageIndices: List<Int>,
+        upscale: String?,
+        upscaleModel: String? = null,
+    ): Int {
+        val upscaleMode = AiUpscaleMode.fromApiValue(upscale) ?: return 0
+        if (!AiUpscaleService.isInstalled()) return 0
+        val meta = loadChapterPageMeta(mangaId = mangaId, chapterId = null, chapterIndex = chapterIndex)
+        val validPages = pageIndices.filter { it >= 0 && it < meta.pages.size }
+        if (validPages.isEmpty()) return 0
+        val sourceId = meta.sourceReference.takeIf { it != LocalSource.ID }
+
+        return AiUpscaleService.prewarmUpscaleBatch(
+            mangaId = mangaId,
+            chapterId = meta.chapterId,
+            pageIndices = validPages,
+            mode = upscaleMode,
+            modelId = upscaleModel,
+        ) { pageIdx ->
+            if (sourceId != null) {
+                SourceGate.withForeground(sourceId) {
+                    getPageImage(
+                        mangaId = mangaId,
+                        chapterId = meta.chapterId,
+                        chapterIndex = chapterIndex,
+                        index = pageIdx,
+                        allowMemoryCacheOnly = true,
+                    )
+                }
+            } else {
+                getPageImage(
+                    mangaId = mangaId,
+                    chapterId = meta.chapterId,
+                    chapterIndex = chapterIndex,
+                    index = pageIdx,
+                    allowMemoryCacheOnly = true,
+                )
+            }
+        }
+    }
+
+    data class ServedPageResult(
+        val stream: InputStream,
+        val mime: String,
+        val upscaleStatus: String? = null,
+    )
+
+    suspend fun getPageImageServeWithMeta(
         userId: Int,
         mangaId: Int,
         chapterIndex: Int,
         index: Int,
         format: String? = null,
-    ): Pair<InputStream, String> {
+        upscale: String? = null,
+        upscaleModel: String? = null,
+        colorize: String? = null,
+        colorizeModel: String? = null,
+    ): ServedPageResult {
         val meta = loadChapterPageMeta(mangaId = mangaId, chapterId = null, chapterIndex = chapterIndex)
         val sourceId = meta.sourceReference.takeIf { it != LocalSource.ID }
 
@@ -286,7 +343,45 @@ object Page {
                 )
             }
 
-        val (inputStream, mime) = fetchPage()
+        val (rawInputStream, rawMime) = fetchPage()
+        val upscaleMode = AiUpscaleMode.fromApiValue(upscale)
+        val upscaleRes =
+            if (upscaleMode != null && AiUpscaleService.isInstalled()) {
+                AiUpscaleService.upscalePageStream(
+                    mangaId = mangaId,
+                    chapterId = meta.chapterId,
+                    pageIndex = index,
+                    mode = upscaleMode,
+                    sourceStream = rawInputStream,
+                    sourceMime = rawMime,
+                    modelId = upscaleModel,
+                )
+            } else {
+                AiUpscaleService.AiUpscalePageResult(rawInputStream, rawMime, "")
+            }
+        val upscaleStatus = upscaleRes.status.takeIf { it.isNotEmpty() }
+        val colorizeStrength = AiColorizeStrength.fromApiValue(colorize)
+        val (inputStream, mime) =
+            if (colorizeStrength != null) {
+                val upscaleKey =
+                    if (upscaleMode != null && upscaleStatus == "applied") {
+                        "${upscaleModel ?: AiUpscaleService.getActiveUpscaleModelId()}:${upscaleMode.apiValue}"
+                    } else {
+                        "orig"
+                    }
+                AiColorizeService.colorizePageStream(
+                    mangaId = mangaId,
+                    chapterId = meta.chapterId,
+                    pageIndex = index,
+                    strength = colorizeStrength,
+                    sourceStream = upscaleRes.stream,
+                    sourceMime = upscaleRes.mime,
+                    modelId = colorizeModel,
+                    upscaleKeyPart = upscaleKey,
+                )
+            } else {
+                upscaleRes.stream to upscaleRes.mime
+            }
         val conversions = userConfig.serveConversions.value(userId)
         val defaultConversion = conversions["default"]
         val formatConversion = format?.let { DownloadConversion(target = it) }
@@ -294,7 +389,7 @@ object Page {
             formatConversion
                 ?: conversions[mime]
                 ?: defaultConversion
-                ?: return inputStream to mime
+                ?: return ServedPageResult(inputStream, mime, upscaleStatus)
 
         val converted =
             try {
@@ -305,11 +400,36 @@ object Page {
                 )
             } catch (e: Exception) {
                 logger.error(e) { "Error while post-processing image" }
-                // re-open cached image in case of an error, since conversion likely (partially) consumed the input stream
-                // so it's likely not possible to serve it
                 fetchPage()
             }
-        return converted?.also { inputStream.close() } ?: (inputStream to mime)
+        val finalPair = converted?.also { inputStream.close() } ?: (inputStream to mime)
+        return ServedPageResult(finalPair.first, finalPair.second, upscaleStatus)
+    }
+
+    suspend fun getPageImageServe(
+        userId: Int,
+        mangaId: Int,
+        chapterIndex: Int,
+        index: Int,
+        format: String? = null,
+        upscale: String? = null,
+        upscaleModel: String? = null,
+        colorize: String? = null,
+        colorizeModel: String? = null,
+    ): Pair<InputStream, String> {
+        val res =
+            getPageImageServeWithMeta(
+                userId = userId,
+                mangaId = mangaId,
+                chapterIndex = chapterIndex,
+                index = index,
+                format = format,
+                upscale = upscale,
+                upscaleModel = upscaleModel,
+                colorize = colorize,
+                colorizeModel = colorizeModel,
+            )
+        return res.stream to res.mime
     }
 
     suspend fun getPageImageDownload(
