@@ -831,6 +831,7 @@ class KcefWebView {
                                     .filter { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
                                     .forEach { cookie ->
                                         networkHelper.clearanceAgents.record(cookie.domain, ua)
+                                        KcefCloudflareSolver.markSolved(cookie.domain)
                                     }
                             }
                             networkHelper.cookieStore.addAllBatch(collected, synchronous = wait || hasClearance)

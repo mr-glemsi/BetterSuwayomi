@@ -82,19 +82,12 @@ object AiColorizeService {
     private val applicationDirs: ApplicationDirs by lazy { Injekt.get() }
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
 
-    private const val ORT_DML_NUGET_URL =
-        "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.22.0"
-    private const val DIRECTML_NUGET_URL =
-        "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.15.4"
-
     private const val MAX_COLORIZE_RAM_CACHE_BYTES = 128L * 1024L * 1024L
     private const val MAX_COLORUNET_GRAY_LONG_SIDE = 2200
     private const val COLORIZE_OVERLOAD_MS = 18_000L
 
-    private val envMutex = Mutex()
-    private val dmlDownloadMutex = Mutex()
     private val sessionMutex = Mutex()
-    private val inferenceSemaphore = Semaphore(1)
+    private val inferenceSemaphore get() = OnnxRuntimeHost.inferenceSemaphore
     private val cancelGeneration = AtomicLong(0L)
     private val inFlightJobs = ConcurrentHashMap<String, CompletableDeferred<Pair<ByteArray, String>?>>()
 
@@ -111,15 +104,6 @@ object AiColorizeService {
     private var ramCacheBytes = 0L
 
     @Volatile
-    private var ortEnv: OrtEnvironment? = null
-
-    @Volatile
-    private var activeProviderLabel: String = "CPU"
-
-    @Volatile
-    private var dmlDllPath: String? = null
-
-    @Volatile
     private var loadedModelId: String? = null
 
     @Volatile
@@ -131,198 +115,22 @@ object AiColorizeService {
     @Volatile
     private var nullTokensData: FloatArray? = null
 
-    fun dmlRuntimeDir(): File = File(applicationDirs.dataRoot, "bin/ai-runtime-dml")
+    fun dmlRuntimeDir(): File = OnnxRuntimeHost.dmlRuntimeDir()
 
-    fun getActiveExecutionProvider(): String = activeProviderLabel
+    fun getActiveExecutionProvider(): String = OnnxRuntimeHost.getActiveExecutionProvider()
 
-    fun isDirectMlInstalled(): Boolean {
-        if (!Platform.current.os.isWindows) return true
-        val dir = dmlRuntimeDir()
-        return File(dir, "onnxruntime.dll").let { it.isFile && it.length() > 1_000_000L }
-    }
+    fun isDirectMlInstalled(): Boolean = OnnxRuntimeHost.isDirectMlInstalled()
 
-    private fun downloadUrlToFile(
-        url: String,
-        target: File,
-    ) {
-        val request = Request.Builder().url(url).build()
-        networkHelper.client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code} downloading $url")
-            }
-            resp.body.byteStream().use { input ->
-                target.outputStream().buffered().use { output -> input.copyTo(output) }
-            }
-        }
-    }
+    suspend fun ensureDirectMlRuntimeInstalled(): Boolean = OnnxRuntimeHost.ensureDirectMlRuntimeInstalled()
 
-    suspend fun ensureDirectMlRuntimeInstalled(): Boolean {
-        if (!Platform.current.os.isWindows) return false
-        if (isDirectMlInstalled()) return true
-        return dmlDownloadMutex.withLock {
-            if (isDirectMlInstalled()) return@withLock true
-            withContext(Dispatchers.IO) {
-                val dir = dmlRuntimeDir()
-                dir.mkdirs()
-                val tmpPkg = File(dir.parentFile, "ort-dml-1.22.0.nupkg.tmp")
-                val tmpDmlPkg = File(dir.parentFile, "directml-1.15.4.nupkg.tmp")
-                try {
-                    downloadUrlToFile(ORT_DML_NUGET_URL, tmpPkg)
-                    ZipInputStream(tmpPkg.inputStream().buffered()).use { zis ->
-                        var entry = zis.nextEntry
-                        while (entry != null) {
-                            val name = entry.name.replace('\\', '/')
-                            if (
-                                name == "runtimes/win-x64/native/onnxruntime.dll" ||
-                                name == "runtimes/win-x64/native/onnxruntime_providers_shared.dll"
-                            ) {
-                                val outFile = File(dir, File(name).name)
-                                val staging = File(dir, "${outFile.name}.tmp")
-                                staging.outputStream().buffered().use { out -> zis.copyTo(out) }
-                                Files.move(staging.toPath(), outFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                            }
-                            zis.closeEntry()
-                            entry = zis.nextEntry
-                        }
-                    }
-
-                    // Reuse DirectML.dll from mangajanai if present, else fetch official Microsoft.AI.DirectML NuGet.
-                    val targetDirectMl = File(dir, "DirectML.dll")
-                    if (!targetDirectMl.isFile || targetDirectMl.length() < 100_000L) {
-                        val existingMjDml = File(applicationDirs.dataRoot, "bin/mangajanai/DirectML.dll")
-                        if (existingMjDml.isFile && existingMjDml.length() > 100_000L) {
-                            Files.copy(existingMjDml.toPath(), targetDirectMl.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                        } else {
-                            runCatching {
-                                downloadUrlToFile(DIRECTML_NUGET_URL, tmpDmlPkg)
-                                ZipInputStream(tmpDmlPkg.inputStream().buffered()).use { zis ->
-                                    var entry = zis.nextEntry
-                                    while (entry != null) {
-                                        val name = entry.name.replace('\\', '/')
-                                        if (name.endsWith("x64-win/DirectML.dll")) {
-                                            val staging = File(dir, "DirectML.dll.tmp")
-                                            staging.outputStream().buffered().use { out -> zis.copyTo(out) }
-                                            Files.move(
-                                                staging.toPath(),
-                                                targetDirectMl.toPath(),
-                                                StandardCopyOption.REPLACE_EXISTING,
-                                            )
-                                            break
-                                        }
-                                        zis.closeEntry()
-                                        entry = zis.nextEntry
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    isDirectMlInstalled()
-                } catch (e: Exception) {
-                    logger.warn(e) { "Failed to download DirectML native runtime; will use CPU fallback" }
-                    false
-                } finally {
-                    tmpPkg.delete()
-                    tmpDmlPkg.delete()
-                }
-            }
-        }
-    }
-
-    internal suspend fun getOrCreateEnv(): OrtEnvironment {
-        ortEnv?.let { return it }
-        return envMutex.withLock {
-            ortEnv?.let { return@withLock it }
-            withContext(Dispatchers.IO) {
-                if (Platform.current.os.isWindows) {
-                    ensureDirectMlRuntimeInstalled()
-                    val dir = dmlRuntimeDir()
-                    val ortDll = File(dir, "onnxruntime.dll")
-                    val dmlDll = File(dir, "DirectML.dll")
-                    if (ortDll.isFile && ortDll.length() > 1_000_000L) {
-                        if (dmlDll.isFile && dmlDll.length() > 100_000L) {
-                            runCatching { System.load(dmlDll.absolutePath) }
-                        }
-                        System.setProperty("onnxruntime.native.onnxruntime.path", ortDll.absolutePath)
-                        dmlDllPath = ortDll.absolutePath
-                    }
-                }
-                val env = OrtEnvironment.getEnvironment()
-                ortEnv = env
-                env
-            }
-        }
-    }
-
-    private fun tryAppendDirectMl(
-        options: OrtSession.SessionOptions,
-        dllPath: String,
-    ): Boolean =
-        runCatching {
-            val lib = NativeLibrary.getInstance(dllPath)
-            val fn = lib.getFunction("OrtSessionOptionsAppendExecutionProvider_DML")
-            val handleField = OrtSession.SessionOptions::class.java.getDeclaredField("nativeHandle")
-            handleField.isAccessible = true
-            val handle = handleField.getLong(options)
-            val statusPtr = fn.invokePointer(arrayOf(Pointer(handle), 0))
-            statusPtr == null
-        }.onFailure { e ->
-            logger.warn(e) { "DirectML provider attach failed; falling back to CPU" }
-        }.getOrDefault(false)
+    internal suspend fun getOrCreateEnv(): OrtEnvironment = OnnxRuntimeHost.getOrCreateEnv()
 
     internal fun createOrtSession(
         env: OrtEnvironment,
         modelFile: File,
         preferGpu: Boolean = true,
         optLevel: OrtSession.SessionOptions.OptLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
-    ): OrtSession {
-        val os = Platform.current.os
-        if (preferGpu && os.isWindows && dmlDllPath != null) {
-            val dmlOpts = OrtSession.SessionOptions()
-            try {
-                dmlOpts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-                dmlOpts.setMemoryPatternOptimization(false)
-                dmlOpts.setOptimizationLevel(optLevel)
-                if (tryAppendDirectMl(dmlOpts, dmlDllPath!!)) {
-                    val session = env.createSession(modelFile.absolutePath, dmlOpts)
-                    activeProviderLabel = "DirectML GPU"
-                    return session
-                }
-            } catch (e: Exception) {
-                logger.warn(e) { "DirectML session creation failed for ${modelFile.name}, falling back to CPU" }
-            } finally {
-                runCatching { dmlOpts.close() }
-            }
-        }
-
-        if (preferGpu && os is OS.MACOS) {
-            val coreMlOpts = OrtSession.SessionOptions()
-            try {
-                coreMlOpts.addCoreML()
-                coreMlOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                val session = env.createSession(modelFile.absolutePath, coreMlOpts)
-                activeProviderLabel = "CoreML GPU"
-                return session
-            } catch (e: Exception) {
-                logger.warn(e) { "CoreML session creation failed for ${modelFile.name}, falling back to CPU" }
-            } finally {
-                runCatching { coreMlOpts.close() }
-            }
-        }
-
-        val cpuOpts = OrtSession.SessionOptions()
-        try {
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
-            cpuOpts.setIntraOpNumThreads(threads)
-            cpuOpts.setInterOpNumThreads(1)
-            cpuOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            cpuOpts.setMemoryPatternOptimization(true)
-            activeProviderLabel = "Native CPU ($threads threads)"
-            return env.createSession(modelFile.absolutePath, cpuOpts)
-        } finally {
-            runCatching { cpuOpts.close() }
-        }
-    }
+    ): OrtSession = OnnxRuntimeHost.createOrtSession(env, modelFile, preferGpu, optLevel)
 
     private suspend fun ensureModelLoaded(modelId: String): Pair<OrtEnvironment, OrtSession> {
         val env = getOrCreateEnv()
@@ -373,7 +181,7 @@ object AiColorizeService {
                     else -> throw IllegalArgumentException("Unsupported colorize model: $modelId")
                 }
                 loadedModelId = modelId
-                logger.info { "Server AI Colorize loaded [$modelId] on $activeProviderLabel" }
+                logger.info { "Server AI Colorize loaded [$modelId] on ${getActiveExecutionProvider()}" }
                 env to mainSession!!
             }
         }
@@ -1029,7 +837,7 @@ object AiColorizeService {
                         runMangaColorV2(env, session, modelId, synthetic, AiColorizeStrength.BALANCED)
                 }
                 val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
-                elapsedMs to activeProviderLabel
+                elapsedMs to getActiveExecutionProvider()
             }
         }
 

@@ -78,8 +78,18 @@ object CEFManager {
 
     private val startMutex = Mutex()
 
+    @Volatile
+    private var managerInitialized = false
+
+    fun isAvailableForSilentSolve(): Boolean =
+        managerInitialized &&
+            serverConfig.kcefEnabled.value &&
+            CefHelper.cefApp.value.isSuccess &&
+            (CefHelper.cefApp.value.getOrNull() != null || isInstallationValid(releaseFile))
+
     fun init() =
         scope.launch {
+            managerInitialized = true
             CefHelper.requestStart = ::requestStart
             serverConfig.subscribeTo(serverConfig.kcefEnabled, CEFManager::prepareAsync, ignoreInitialValue = false)
 

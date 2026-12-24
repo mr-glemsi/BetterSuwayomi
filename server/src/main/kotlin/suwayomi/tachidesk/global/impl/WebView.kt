@@ -30,6 +30,8 @@ object WebView : Websocket<String>() {
     val canSendFrame: Boolean
         get() = unacknowledgedFrames.get() < MAX_UNACKNOWLEDGED_FRAMES
 
+    fun isInteractiveSessionActive(): Boolean = clients.isNotEmpty() || driver != null
+
     override fun addClient(ctx: WsContext) {
         if (clients.isNotEmpty()) {
             // TODO: allow multiple concurrent accesses?

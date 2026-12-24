@@ -29,6 +29,7 @@ import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
+import suwayomi.tachidesk.global.impl.KcefCloudflareSolver
 import suwayomi.tachidesk.global.impl.WebView
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.queries.filter.BooleanFilter
@@ -201,16 +202,43 @@ class SourceQuery {
                             }
                         }
 
-                    firstResult
-                        ?: probeClient
-                            .newCall(request.newBuilder().header("User-Agent", syncedUa).build())
-                            .execute()
-                            .use { retryResponse ->
-                                val hasClearanceAfter =
-                                    (network.cookieStore.get(retryResponse.request.url) + network.cookieStore.get(httpUrl))
-                                        .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
-                                classifyProbeResponse(sourceId, targetUrl, retryResponse, hasClearanceAfter)
-                            }
+                    val probeResult =
+                        firstResult
+                            ?: probeClient
+                                .newCall(request.newBuilder().header("User-Agent", syncedUa).build())
+                                .execute()
+                                .use { retryResponse ->
+                                    val hasClearanceAfter =
+                                        (network.cookieStore.get(retryResponse.request.url) + network.cookieStore.get(httpUrl))
+                                            .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                                    classifyProbeResponse(sourceId, targetUrl, retryResponse, hasClearanceAfter)
+                                }
+
+                    if (probeResult.status == SourceCloudflareStatus.CLOUDFLARE_REQUIRED &&
+                        KcefCloudflareSolver.isAvailable() &&
+                        !WebView.isInteractiveSessionActive()
+                    ) {
+                        val solveResult = KcefCloudflareSolver.solveForRequest(httpUrl)
+                        if (solveResult is KcefCloudflareSolver.SolveResult.Success) {
+                            return@withContext probeClient
+                                .newCall(request.newBuilder().header("User-Agent", solveResult.userAgent).build())
+                                .execute()
+                                .use { postSolveResponse ->
+                                    val hasClearanceAfter =
+                                        (network.cookieStore.get(postSolveResponse.request.url) + network.cookieStore.get(httpUrl))
+                                            .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                                    val classified =
+                                        classifyProbeResponse(sourceId, targetUrl, postSolveResponse, hasClearanceAfter)
+                                    if (classified.status == SourceCloudflareStatus.OK) {
+                                        classified.copy(message = "Auto-cleared in background")
+                                    } else {
+                                        classified
+                                    }
+                                }
+                        }
+                    }
+
+                    probeResult
                 } catch (e: Exception) {
                     SourceCloudflareCheckType(
                         sourceId = sourceId,

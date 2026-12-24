@@ -20,6 +20,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.TestInstance
+import suwayomi.tachidesk.global.impl.KcefCloudflareSolver
 import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.test.ApplicationTest
 import uy.kohesive.injekt.Injekt
@@ -220,6 +221,119 @@ class CloudflareInterceptorTest : ApplicationTest() {
         } finally {
             network.cookieStore.remove(URI("https://$host"))
             network.setUserAgent(previousUa)
+        }
+    }
+
+    @Test
+    fun `auto-solves Cloudflare silently via embedded KCEF and retries with fresh cookie`() {
+        val network = Injekt.get<NetworkHelper>()
+        val host = "silent-kcef-ok.example.org"
+        val solvedUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/147.0.0.0 Safari/537.36"
+
+        try {
+            serverConfig.flareSolverrEnabled.value = false
+            KcefCloudflareSolver.resetStateForTests()
+            KcefCloudflareSolver.testSolverOverride = { url, _ ->
+                network.cookieStore.addAllBatch(
+                    listOf(
+                        Cookie
+                            .Builder()
+                            .name("cf_clearance")
+                            .value("fresh_silent_token")
+                            .domain(url.host)
+                            .path("/")
+                            .secure()
+                            .expiresAt(System.currentTimeMillis() + 60_000)
+                            .build(),
+                    ),
+                    synchronous = true,
+                )
+                KcefCloudflareSolver.SolveResult.Success(solvedUa)
+            }
+
+            val interceptor = CloudflareInterceptor {}
+            val initialRequest = Request.Builder().url("https://$host/chapter/1").build()
+            var attempts = 0
+            val chain =
+                Proxy.newProxyInstance(
+                    Interceptor.Chain::class.java.classLoader,
+                    arrayOf(Interceptor.Chain::class.java),
+                ) { _, method, args ->
+                    when (method.name) {
+                        "request" -> initialRequest
+
+                        "proceed" -> {
+                            attempts++
+                            val req = args[0] as Request
+                            if (attempts == 1) {
+                                Response
+                                    .Builder()
+                                    .request(req)
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(403)
+                                    .message("Forbidden")
+                                    .header("Server", "cloudflare")
+                                    .body("cf challenge".toResponseBody())
+                                    .build()
+                            } else {
+                                assertEquals(solvedUa, req.header("User-Agent"))
+                                assertTrue(req.header("Cookie").orEmpty().contains("cf_clearance=fresh_silent_token"))
+                                Response
+                                    .Builder()
+                                    .request(req)
+                                    .protocol(Protocol.HTTP_1_1)
+                                    .code(200)
+                                    .message("OK")
+                                    .body("chapter-ok".toResponseBody())
+                                    .build()
+                            }
+                        }
+
+                        else -> throw UnsupportedOperationException("Unexpected call: ${method.name}")
+                    }
+                } as Interceptor.Chain
+
+            val response = interceptor.intercept(chain)
+            assertEquals(200, response.code)
+            assertEquals(2, attempts)
+        } finally {
+            KcefCloudflareSolver.resetStateForTests()
+            network.cookieStore.remove(URI("https://$host"))
+        }
+    }
+
+    @Test
+    fun `falls back to CloudflareChallengeException when silent KCEF cannot clear interactive challenge`() {
+        val host = "silent-kcef-fail.example.org"
+        val url = "https://$host/chapter/2"
+        try {
+            serverConfig.flareSolverrEnabled.value = false
+            KcefCloudflareSolver.resetStateForTests()
+            KcefCloudflareSolver.testSolverOverride = { _, _ ->
+                KcefCloudflareSolver.SolveResult.Failed("interactive turnstile required")
+            }
+
+            val interceptor = CloudflareInterceptor {}
+            val request = Request.Builder().url(url).build()
+            val cfResponse =
+                Response
+                    .Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(403)
+                    .message("Forbidden")
+                    .header("Server", "cloudflare")
+                    .body("cf challenge".toResponseBody())
+                    .build()
+
+            val ex =
+                assertFailsWith<CloudflareChallengeException> {
+                    interceptor.intercept(fakeChain(request, cfResponse))
+                }
+            assertEquals(url, ex.url)
+            assertTrue(ex.message.orEmpty().contains("Open in WebView: $url"))
+        } finally {
+            KcefCloudflareSolver.resetStateForTests()
         }
     }
 }

@@ -1,0 +1,849 @@
+package suwayomi.tachidesk.manga.impl.util.translation
+
+/*
+ * Copyright (C) Contributors to the Suwayomi project
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtSession
+import eu.kanade.tachiyomi.network.NetworkHelper
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import suwayomi.tachidesk.manga.impl.util.storage.OnnxRuntimeHost
+import suwayomi.tachidesk.server.ApplicationDirs
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import java.awt.Color
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.FloatBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.imageio.ImageIO
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Local ONNX speech-bubble / text-block detector using `comic-text-detector` (~90 MB),
+ * running on DirectML GPU (Windows), CoreML (macOS), or multi-threaded CPU via [OnnxRuntimeHost].
+ */
+object BubbleDetectorService {
+    private val logger = KotlinLogging.logger {}
+    private val applicationDirs: ApplicationDirs by lazy { Injekt.get() }
+    private val networkHelper: NetworkHelper by lazy { Injekt.get() }
+
+    const val MODEL_COMIC_TEXT_DETECTOR = "comic-text-detector"
+    private const val MODEL_FILE_NAME = "comictextdetector.pt.onnx"
+    private const val MODEL_DOWNLOAD_URL =
+        "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx"
+    private const val EXPECTED_SIZE_BYTES = 94_700_000L // ~90.3 MB
+    private const val MIN_VALID_SIZE_BYTES = 50_000_000L
+
+    private const val INPUT_SIZE = 1024
+    private const val CONF_THRESHOLD = 0.35f
+    private const val NMS_IOU_THRESHOLD = 0.45f
+    private const val MAX_BUBBLES_PER_PAGE = 48
+
+    private val sessionMutex = Mutex()
+    private val downloadMutex = Mutex()
+
+    @Volatile
+    private var session: OrtSession? = null
+
+    private val downloading = AtomicBoolean(false)
+    private val downloadProgress = AtomicInteger(0)
+
+    @Volatile
+    private var lastDownloadError: String? = null
+
+    fun modelDir(): File = File(applicationDirs.dataRoot, "bin/ai-models/$MODEL_COMIC_TEXT_DETECTOR")
+
+    fun modelFile(): File = File(modelDir(), MODEL_FILE_NAME)
+
+    fun isModelInstalled(): Boolean = modelFile().let { it.isFile && it.length() >= MIN_VALID_SIZE_BYTES }
+
+    fun getModelStatuses(): List<TranslationModelStatus> {
+        val file = modelFile()
+        val installed = isModelInstalled()
+        return listOf(
+            TranslationModelStatus(
+                id = MODEL_COMIC_TEXT_DETECTOR,
+                name = "Comic Text Detector (ONNX)",
+                description = "Fast local speech-bubble and text-box detector (~90 MB, DirectML GPU / CPU).",
+                required = true,
+                installed = installed,
+                downloading = downloading.get(),
+                downloadProgress = if (installed) 100 else downloadProgress.get(),
+                sizeBytes = if (file.isFile) file.length() else 0L,
+                expectedSizeBytes = EXPECTED_SIZE_BYTES,
+                executionProvider = OnnxRuntimeHost.getActiveExecutionProvider(),
+                lastError = lastDownloadError,
+            ),
+        )
+    }
+
+    suspend fun downloadModel(modelId: String): TranslationModelStatus {
+        require(modelId == MODEL_COMIC_TEXT_DETECTOR) { "Unknown translation model: $modelId" }
+        if (isModelInstalled()) return getModelStatuses().first()
+
+        return downloadMutex.withLock {
+            if (isModelInstalled()) return@withLock getModelStatuses().first()
+            downloading.set(true)
+            downloadProgress.set(0)
+            lastDownloadError = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val dir = modelDir()
+                    dir.mkdirs()
+                    val target = modelFile()
+                    val staging = File(dir, "$MODEL_FILE_NAME.tmp")
+                    try {
+                        val request = Request.Builder().url(MODEL_DOWNLOAD_URL).build()
+                        networkHelper.client.newCall(request).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                throw IllegalStateException("HTTP ${resp.code} downloading comic-text-detector")
+                            }
+                            val totalBytes = resp.body.contentLength().takeIf { it > 0L } ?: EXPECTED_SIZE_BYTES
+                            var downloaded = 0L
+                            resp.body.byteStream().use { input ->
+                                staging.outputStream().buffered().use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        output.write(buffer, 0, read)
+                                        downloaded += read
+                                        val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                        downloadProgress.set(pct)
+                                    }
+                                }
+                            }
+                        }
+                        if (staging.length() < MIN_VALID_SIZE_BYTES) {
+                            throw IllegalStateException(
+                                "Downloaded model file is unexpectedly small (${staging.length()} bytes)",
+                            )
+                        }
+                        Files.move(staging.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                        downloadProgress.set(100)
+                        logger.info { "Downloaded comic-text-detector ONNX (${target.length()} bytes)" }
+                    } finally {
+                        if (staging.exists()) staging.delete()
+                    }
+                }
+            } catch (e: Exception) {
+                lastDownloadError = e.message ?: "Download failed"
+                logger.warn(e) { "Failed to download comic-text-detector" }
+                throw e
+            } finally {
+                downloading.set(false)
+            }
+            getModelStatuses().first()
+        }
+    }
+
+    suspend fun deleteModel(modelId: String): TranslationModelStatus {
+        require(modelId == MODEL_COMIC_TEXT_DETECTOR) { "Unknown translation model: $modelId" }
+        sessionMutex.withLock {
+            runCatching { session?.close() }
+            session = null
+        }
+        withContext(Dispatchers.IO) {
+            modelFile().delete()
+        }
+        downloadProgress.set(0)
+        lastDownloadError = null
+        return getModelStatuses().first()
+    }
+
+    private suspend fun ensureSessionLoaded(): OrtSession {
+        session?.let { return it }
+        return sessionMutex.withLock {
+            session?.let { return@withLock it }
+            if (!isModelInstalled()) {
+                throw IllegalStateException("Bubble detector model is not installed. Download it in Settings > AI Models & GPU.")
+            }
+            val env = OnnxRuntimeHost.getOrCreateEnv()
+            withContext(Dispatchers.IO) {
+                val created = OnnxRuntimeHost.createOrtSession(env, modelFile(), preferGpu = true)
+                session = created
+                logger.info { "Loaded comic-text-detector on ${OnnxRuntimeHost.getActiveExecutionProvider()}" }
+                created
+            }
+        }
+    }
+
+    /**
+     * Detects speech bubbles / text blocks on [image], samples their background & contrast colors,
+     * and returns them ordered according to [readingMode] ("RTL" for manga, "LTR"/"WEBTOON" otherwise).
+     */
+    suspend fun detectBubbles(
+        image: BufferedImage,
+        readingMode: String = "RTL",
+    ): List<DetectedBubble> {
+        val ortSession = ensureSessionLoaded()
+        val env = OnnxRuntimeHost.getOrCreateEnv()
+
+        val origW = image.width
+        val origH = image.height
+        if (origW <= 0 || origH <= 0) return emptyList()
+
+        // Letterbox resize into 1024x1024 maintaining aspect ratio (top-left aligned, zero-padded like comic-text-detector)
+        val scale = min(INPUT_SIZE.toFloat() / origW.toFloat(), INPUT_SIZE.toFloat() / origH.toFloat())
+        val resizedW = max(1, (origW * scale).roundToInt())
+        val resizedH = max(1, (origH * scale).roundToInt())
+
+        val (rawDetections, segMask) =
+            OnnxRuntimeHost.inferenceSemaphore.withPermit {
+                withContext(Dispatchers.IO) {
+                    val canvas = BufferedImage(INPUT_SIZE, INPUT_SIZE, BufferedImage.TYPE_INT_RGB)
+                    val g = canvas.createGraphics()
+                    try {
+                        g.color = Color.BLACK
+                        g.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE)
+                        g.setRenderingHint(
+                            RenderingHints.KEY_INTERPOLATION,
+                            RenderingHints.VALUE_INTERPOLATION_BILINEAR,
+                        )
+                        g.drawImage(image, 0, 0, resizedW, resizedH, null)
+                    } finally {
+                        g.dispose()
+                    }
+
+                    val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+                    canvas.getRGB(0, 0, INPUT_SIZE, INPUT_SIZE, pixels, 0, INPUT_SIZE)
+
+                    val planeSize = INPUT_SIZE * INPUT_SIZE
+                    val inputData = FloatArray(3 * planeSize)
+                    for (i in 0 until planeSize) {
+                        val rgb = pixels[i]
+                        inputData[i] = ((rgb shr 16) and 0xFF) / 255.0f
+                        inputData[planeSize + i] = ((rgb shr 8) and 0xFF) / 255.0f
+                        inputData[2 * planeSize + i] = (rgb and 0xFF) / 255.0f
+                    }
+
+                    val inputName = ortSession.inputNames.first()
+                    val tensorShape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), tensorShape).use { tensor ->
+                        ortSession.run(mapOf(inputName to tensor)).use { results ->
+                            val boxes = parseBlkDetections(results, scale, origW, origH)
+                            val mask = extractSegMask(results)
+                            boxes to mask
+                        }
+                    }
+                }
+            }
+
+        val nmsFiltered = applyNms(rawDetections, NMS_IOU_THRESHOLD).take(MAX_BUBBLES_PER_PAGE)
+        val refinedBoxes =
+            if (segMask != null) {
+                nmsFiltered.flatMap { box -> refineAndSplitWithSegMask(box, segMask, scale, origW, origH) }
+            } else {
+                nmsFiltered.map { it to emptyList<NormalizedRect>() }
+            }
+
+        val enriched =
+            refinedBoxes.mapNotNull { (box, eraseRects) ->
+                val sample = sampleBubbleColors(image, box)
+                // v1 filter: skip tiny or extremely noisy non-bubble artifacts when confidence is borderline
+                val areaRatio = box.width * box.height
+                if (areaRatio < 0.00035f || (sample.bgVariance > 68f && box.confidence < 0.55f)) {
+                    null
+                } else {
+                    val maskUrl = buildOutlineSafeMaskPngDataUrl(image, box, segMask, scale, sample.bgColorHex)
+                    DetectedBubble(
+                        id = 0,
+                        x = box.x,
+                        y = box.y,
+                        width = box.width,
+                        height = box.height,
+                        confidence = box.confidence,
+                        bgColorHex = sample.bgColorHex,
+                        bgGradientEndHex = null,
+                        textColorHex = sample.textColorHex,
+                        bgVariance = sample.bgVariance,
+                        isDarkBg = sample.isDarkBg,
+                        eraseRects = if (maskUrl != null) emptyList() else eraseRects,
+                        maskDataUrl = maskUrl,
+                    )
+                }
+            }
+
+        return sortBubblesInReadingOrder(enriched, readingMode)
+    }
+
+    internal data class RawBox(
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+        val confidence: Float,
+    )
+
+    private data class SegMaskData(
+        val data: FloatArray,
+        val width: Int,
+        val height: Int,
+        val threshold: Float,
+    )
+
+    private fun extractSegMask(results: OrtSession.Result): SegMaskData? {
+        val segTensor =
+            results.get("seg").orElseGet {
+                results.firstOrNull { entry ->
+                    val tensor = entry.value as? OnnxTensor ?: return@firstOrNull false
+                    val shape = tensor.info.shape
+                    shape.size == 4 && shape[1] == 1L && shape[2] >= 128L && shape[3] >= 128L
+                }?.value
+            } as? OnnxTensor ?: return null
+        val shape = segTensor.info.shape
+        val h = shape[2].toInt()
+        val w = shape[3].toInt()
+        val fb = segTensor.floatBuffer
+        val flat = FloatArray(fb.remaining())
+        fb.get(flat)
+        if (flat.size != w * h) return null
+
+        var maxSample = 0f
+        var i = 0
+        while (i < flat.size) {
+            if (flat[i] > maxSample) maxSample = flat[i]
+            i += 64
+        }
+        val threshold = if (maxSample > 2.0f) 55f else 0.20f
+        return SegMaskData(data = flat, width = w, height = h, threshold = threshold)
+    }
+
+    /**
+     * Uses the pixel-level `seg` text mask inside [box] to:
+     * 1. Split connected double-lobe bubbles (e.g. upper-left + lower-right lobes) into separate bubbles
+     *    so the curved black outline between lobes is never painted over.
+     * 2. Produce dilated line-by-line [NormalizedRect] erase masks covering 100% of old letters/dots
+     *    without touching the surrounding speech bubble border.
+     */
+    private fun refineAndSplitWithSegMask(
+        box: RawBox,
+        segMask: SegMaskData,
+        scale: Float,
+        origW: Int,
+        origH: Int,
+    ): List<Pair<RawBox, List<NormalizedRect>>> {
+        val sxScale = segMask.width.toFloat() / INPUT_SIZE.toFloat()
+        val syScale = segMask.height.toFloat() / INPUT_SIZE.toFloat()
+        val effScaleX = scale * sxScale
+        val effScaleY = scale * syScale
+
+        val mx1 = (box.x * origW * effScaleX).roundToInt().coerceIn(0, segMask.width - 1)
+        val my1 = (box.y * origH * effScaleY).roundToInt().coerceIn(0, segMask.height - 1)
+        val mx2 = ((box.x + box.width) * origW * effScaleX).roundToInt().coerceIn(mx1 + 1, segMask.width)
+        val my2 = ((box.y + box.height) * origH * effScaleY).roundToInt().coerceIn(my1 + 1, segMask.height)
+
+        data class LineBand(val y1: Int, val y2: Int, val x1: Int, val x2: Int)
+
+        val bands = ArrayList<LineBand>()
+        var inBand = false
+        var bandY1 = my1
+        var bandX1 = mx2
+        var bandX2 = mx1
+
+        for (y in my1 until my2) {
+            val rowOff = y * segMask.width
+            var rowMinX = mx2
+            var rowMaxX = mx1
+            var count = 0
+            for (x in mx1 until mx2) {
+                if (segMask.data[rowOff + x] >= segMask.threshold) {
+                    if (x < rowMinX) rowMinX = x
+                    if (x > rowMaxX) rowMaxX = x
+                    count++
+                }
+            }
+            if (count >= 2) {
+                if (!inBand) {
+                    inBand = true
+                    bandY1 = y
+                    bandX1 = rowMinX
+                    bandX2 = rowMaxX
+                } else {
+                    if (rowMinX < bandX1) bandX1 = rowMinX
+                    if (rowMaxX > bandX2) bandX2 = rowMaxX
+                }
+            } else if (inBand) {
+                inBand = false
+                if (y - bandY1 >= 2 && bandX2 > bandX1) {
+                    bands.add(LineBand(bandY1, y, bandX1, bandX2 + 1))
+                }
+            }
+        }
+        if (inBand && my2 - bandY1 >= 2 && bandX2 > bandX1) {
+            bands.add(LineBand(bandY1, my2, bandX1, bandX2 + 1))
+        }
+
+        if (bands.isEmpty()) {
+            return listOf(box to emptyList())
+        }
+
+        val clusters = ArrayList<MutableList<LineBand>>()
+        for (band in bands) {
+            val prevCluster = clusters.lastOrNull()
+            if (prevCluster == null) {
+                clusters.add(mutableListOf(band))
+                continue
+            }
+            val last = prevCluster.last()
+            val vGap = band.y1 - last.y2
+            val prevAvgCenterX = prevCluster.map { (it.x1 + it.x2) / 2.0 }.average()
+            val curCenterX = (band.x1 + band.x2) / 2.0
+            val boxWidthMask = (mx2 - mx1).coerceAtLeast(1).toDouble()
+            val xShiftRatio = abs(curCenterX - prevAvgCenterX) / boxWidthMask
+
+            val gapThreshold = max(4, (6f * syScale).roundToInt())
+            val bigGapThreshold = max(14, (24f * syScale).roundToInt())
+            if ((vGap >= gapThreshold && xShiftRatio >= 0.16) || vGap >= bigGapThreshold) {
+                clusters.add(mutableListOf(band))
+            } else {
+                prevCluster.add(band)
+            }
+        }
+
+        val padMaskX = max(4, (7f * sxScale).roundToInt())
+        val padMaskY = max(4, (6f * syScale).roundToInt())
+        return clusters.map { cluster ->
+            val eraseRects =
+                cluster.map { lb ->
+                    val ex1 = ((lb.x1 - padMaskX).coerceAtLeast(0) / effScaleX / origW).coerceIn(0f, 1f)
+                    val ey1 = ((lb.y1 - padMaskY).coerceAtLeast(0) / effScaleY / origH).coerceIn(0f, 1f)
+                    val ex2 = ((lb.x2 + padMaskX).coerceAtMost(segMask.width) / effScaleX / origW).coerceIn(ex1, 1f)
+                    val ey2 = ((lb.y2 + padMaskY).coerceAtMost(segMask.height) / effScaleY / origH).coerceIn(ey1, 1f)
+                    NormalizedRect(
+                        x = ex1,
+                        y = ey1,
+                        width = (ex2 - ex1).coerceAtLeast(0.002f),
+                        height = (ey2 - ey1).coerceAtLeast(0.002f),
+                    )
+                }
+            val cx1 = eraseRects.minOf { it.x }
+            val cy1 = eraseRects.minOf { it.y }
+            val cx2 = eraseRects.maxOf { it.x + it.width }
+            val cy2 = eraseRects.maxOf { it.y + it.height }
+            val subBox =
+                RawBox(
+                    x = cx1,
+                    y = cy1,
+                    width = (cx2 - cx1).coerceAtLeast(0.01f),
+                    height = (cy2 - cy1).coerceAtLeast(0.01f),
+                    confidence = box.confidence,
+                )
+            subBox to eraseRects
+        }
+    }
+
+    /**
+     * Generates a compact transparent PNG mask (data URL) covering ONLY the original text pixels
+     * inside [box] using the ONNX `seg` mask, with outline-safe dilation that stops strictly at
+     * the speech bubble's drawn border so oval/curved outlines are never notched or erased.
+     */
+    private fun buildOutlineSafeMaskPngDataUrl(
+        image: BufferedImage,
+        box: RawBox,
+        segMask: SegMaskData?,
+        scale: Float,
+        bgColorHex: String,
+    ): String? {
+        if (segMask == null) return null
+        val origW = image.width
+        val origH = image.height
+        val bx = (box.x * origW).roundToInt().coerceIn(0, origW - 1)
+        val by = (box.y * origH).roundToInt().coerceIn(0, origH - 1)
+        val bw = (box.width * origW).roundToInt().coerceIn(1, origW - bx)
+        val bh = (box.height * origH).roundToInt().coerceIn(1, origH - by)
+        if (bw < 6 || bh < 6) return null
+
+        val maxMaskDim = 260
+        val maskScale = min(1f, maxMaskDim.toFloat() / max(bw, bh).toFloat())
+        val mw = (bw * maskScale).roundToInt().coerceAtLeast(8)
+        val mh = (bh * maskScale).roundToInt().coerceAtLeast(8)
+
+        val parsedBg = runCatching { Color.decode(bgColorHex) }.getOrElse { Color.WHITE }
+        val bgR = parsedBg.red
+        val bgG = parsedBg.green
+        val bgB = parsedBg.blue
+        val opaqueBgArgb = (0xFF shl 24) or (bgR shl 16) or (bgG shl 8) or bgB
+
+        val sxScale = segMask.width.toFloat() / INPUT_SIZE.toFloat()
+        val syScale = segMask.height.toFloat() / INPUT_SIZE.toFloat()
+        val effScaleX = scale * sxScale
+        val effScaleY = scale * syScale
+        val coreThr = segMask.threshold
+        val softThr = segMask.threshold * 0.35f
+
+        val size = mw * mh
+        val coreText = BooleanArray(size)
+        val softText = BooleanArray(size)
+        val bgLike = BooleanArray(size)
+        var coreCount = 0
+
+        for (py in 0 until mh) {
+            val imgY = (by + ((py + 0.5f) * bh / mh)).toInt().coerceIn(0, origH - 1)
+            val segY = (imgY * effScaleY).roundToInt().coerceIn(0, segMask.height - 1)
+            val segRowOff = segY * segMask.width
+            val rowOff = py * mw
+            for (px in 0 until mw) {
+                val imgX = (bx + ((px + 0.5f) * bw / mw)).toInt().coerceIn(0, origW - 1)
+                val segX = (imgX * effScaleX).roundToInt().coerceIn(0, segMask.width - 1)
+                val segVal = segMask.data[segRowOff + segX]
+                val idx = rowOff + px
+                if (segVal >= coreThr) {
+                    coreText[idx] = true
+                    softText[idx] = true
+                    coreCount++
+                } else if (segVal >= softThr) {
+                    softText[idx] = true
+                }
+                val rgb = image.getRGB(imgX, imgY)
+                val r = (rgb shr 16) and 0xFF
+                val g = (rgb shr 8) and 0xFF
+                val b = rgb and 0xFF
+                val dist = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+                if (dist <= 68) {
+                    bgLike[idx] = true
+                }
+            }
+        }
+        if (coreCount == 0) return null
+
+        val maskImg = BufferedImage(mw, mh, BufferedImage.TYPE_INT_ARGB)
+        val dilateRadius = 4
+        var paintedCount = 0
+
+        for (py in 0 until mh) {
+            val rowOff = py * mw
+            for (px in 0 until mw) {
+                val idx = rowOff + px
+                val shouldPaint =
+                    if (coreText[idx]) {
+                        true
+                    } else if (softText[idx] || bgLike[idx]) {
+                        var nearCore = false
+                        val yMin = max(0, py - dilateRadius)
+                        val yMax = min(mh - 1, py + dilateRadius)
+                        val xMin = max(0, px - dilateRadius)
+                        val xMax = min(mw - 1, px + dilateRadius)
+                        loop@ for (ny in yMin..yMax) {
+                            val nRow = ny * mw
+                            val dy = ny - py
+                            for (nx in xMin..xMax) {
+                                val dx = nx - px
+                                if (dx * dx + dy * dy <= dilateRadius * dilateRadius && coreText[nRow + nx]) {
+                                    nearCore = true
+                                    break@loop
+                                }
+                            }
+                        }
+                        nearCore
+                    } else {
+                        false
+                    }
+                if (shouldPaint) {
+                    maskImg.setRGB(px, py, opaqueBgArgb)
+                    paintedCount++
+                }
+            }
+        }
+        if (paintedCount == 0) return null
+
+        return runCatching {
+            val baos = ByteArrayOutputStream()
+            ImageIO.write(maskImg, "png", baos)
+            "data:image/png;base64," + Base64.getEncoder().encodeToString(baos.toByteArray())
+        }.getOrNull()
+    }
+
+    private fun parseBlkDetections(
+        results: OrtSession.Result,
+        scale: Float,
+        origW: Int,
+        origH: Int,
+    ): List<RawBox> {
+        // comictextdetector.pt.onnx outputs: "blk" [1, N, 7] (cx, cy, w, h, obj_conf, cls0, cls1)
+        val blkValue =
+            results.get("blk").orElseGet {
+                results.firstOrNull { entry ->
+                    val tensor = entry.value as? OnnxTensor ?: return@firstOrNull false
+                    val shape = tensor.info.shape
+                    shape.size == 3 && shape[2] >= 5L
+                }?.value
+            } as? OnnxTensor ?: return emptyList()
+
+        val shape = blkValue.info.shape
+        if (shape.size != 3) return emptyList()
+        val numBoxes = shape[1].toInt()
+        val stride = shape[2].toInt()
+        if (stride < 5 || numBoxes <= 0) return emptyList()
+
+        val fb = blkValue.floatBuffer
+        val flat = FloatArray(fb.remaining())
+        fb.get(flat)
+
+        val boxes = ArrayList<RawBox>(64)
+        for (i in 0 until numBoxes) {
+            val base = i * stride
+            val objConf = flat[base + 4]
+            if (objConf < CONF_THRESHOLD) continue
+
+            val clsConf =
+                if (stride >= 7) {
+                    max(flat[base + 5], flat[base + 6])
+                } else if (stride == 6) {
+                    flat[base + 5]
+                } else {
+                    1.0f
+                }
+            val score = objConf * clsConf
+            if (score < CONF_THRESHOLD) continue
+
+            val cx = flat[base] / scale
+            val cy = flat[base + 1] / scale
+            val bw = flat[base + 2] / scale
+            val bh = flat[base + 3] / scale
+
+            val x1 = (cx - bw / 2f).coerceIn(0f, origW.toFloat())
+            val y1 = (cy - bh / 2f).coerceIn(0f, origH.toFloat())
+            val x2 = (cx + bw / 2f).coerceIn(0f, origW.toFloat())
+            val y2 = (cy + bh / 2f).coerceIn(0f, origH.toFloat())
+
+            val normW = (x2 - x1) / origW.toFloat()
+            val normH = (y2 - y1) / origH.toFloat()
+            if (normW <= 0.008f || normH <= 0.008f) continue
+
+            boxes.add(
+                RawBox(
+                    x = x1 / origW.toFloat(),
+                    y = y1 / origH.toFloat(),
+                    width = normW,
+                    height = normH,
+                    confidence = score,
+                ),
+            )
+        }
+        return boxes
+    }
+
+    internal fun applyNms(
+        boxes: List<RawBox>,
+        iouThreshold: Float,
+    ): List<RawBox> {
+        if (boxes.size <= 1) return boxes
+        val sorted = boxes.sortedByDescending { it.confidence }
+        val kept = ArrayList<RawBox>(sorted.size)
+        for (candidate in sorted) {
+            var suppressed = false
+            for (existing in kept) {
+                if (computeIoU(candidate, existing) > iouThreshold) {
+                    suppressed = true
+                    break
+                }
+            }
+            if (!suppressed) kept.add(candidate)
+        }
+        return kept
+    }
+
+    private fun computeIoU(
+        a: RawBox,
+        b: RawBox,
+    ): Float {
+        val x1 = max(a.x, b.x)
+        val y1 = max(a.y, b.y)
+        val x2 = min(a.x + a.width, b.x + b.width)
+        val y2 = min(a.y + a.height, b.y + b.height)
+        val inter = max(0f, x2 - x1) * max(0f, y2 - y1)
+        if (inter <= 0f) return 0f
+        val union = (a.width * a.height) + (b.width * b.height) - inter
+        return if (union <= 0f) 0f else inter / union
+    }
+
+    private data class ColorSample(
+        val bgColorHex: String,
+        val textColorHex: String,
+        val bgVariance: Float,
+        val isDarkBg: Boolean,
+    )
+
+    private fun sampleBubbleColors(
+        image: BufferedImage,
+        box: RawBox,
+    ): ColorSample {
+        val w = image.width
+        val h = image.height
+        val x1 = (box.x * w).roundToInt().coerceIn(0, w - 1)
+        val y1 = (box.y * h).roundToInt().coerceIn(0, h - 1)
+        val x2 = ((box.x + box.width) * w).roundToInt().coerceIn(x1 + 1, w)
+        val y2 = ((box.y + box.height) * h).roundToInt().coerceIn(y1 + 1, h)
+
+        val bw = (x2 - x1).coerceAtLeast(1)
+        val bh = (y2 - y1).coerceAtLeast(1)
+
+        // 1. Sample a tight perimeter ring (4% inside the box edges) to determine the TRUE bubble background color.
+        //    Unlike the center (which holds big bold letters), the perimeter sits on the clean bubble fill!
+        val padX = max(1, (bw * 0.04f).roundToInt())
+        val padY = max(1, (bh * 0.04f).roundToInt())
+        val px1 = (x1 + padX).coerceIn(x1, x2 - 1)
+        val px2 = (x2 - 1 - padX).coerceIn(px1, x2 - 1)
+        val py1 = (y1 + padY).coerceIn(y1, y2 - 1)
+        val py2 = (y2 - 1 - padY).coerceIn(py1, y2 - 1)
+
+        val borderSamples = ArrayList<Int>(64)
+        val borderSteps = 12
+        for (i in 0..borderSteps) {
+            val sx = px1 + ((px2 - px1) * i) / borderSteps
+            val sy = py1 + ((py2 - py1) * i) / borderSteps
+            borderSamples.add(image.getRGB(sx, py1))
+            borderSamples.add(image.getRGB(sx, py2))
+            borderSamples.add(image.getRGB(px1, sy))
+            borderSamples.add(image.getRGB(px2, sy))
+        }
+
+        if (borderSamples.isEmpty()) {
+            return ColorSample("#FFFFFF", "#111111", 0f, false)
+        }
+
+        // Median R, G, B on perimeter ring -> true bubble background (black bubble => black, white bubble => white!)
+        val bRs = IntArray(borderSamples.size) { (borderSamples[it] shr 16) and 0xFF }.also { it.sort() }
+        val bGs = IntArray(borderSamples.size) { (borderSamples[it] shr 8) and 0xFF }.also { it.sort() }
+        val bBs = IntArray(borderSamples.size) { borderSamples[it] and 0xFF }.also { it.sort() }
+        val mid = borderSamples.size / 2
+        val rawBgR = bRs[mid]
+        val rawBgG = bGs[mid]
+        val rawBgB = bBs[mid]
+
+        var sqDiffSum = 0.0
+        for (rgb in borderSamples) {
+            val dr = ((rgb shr 16) and 0xFF) - rawBgR
+            val dg = ((rgb shr 8) and 0xFF) - rawBgG
+            val db = (rgb and 0xFF) - rawBgB
+            sqDiffSum += (dr * dr + dg * dg + db * db) / 3.0
+        }
+        val stdDev = sqrt(sqDiffSum / borderSamples.size).toFloat()
+
+        // Snap near-pure white or near-pure black so the patch blends invisibly into the real speech bubble
+        val isNearWhite = rawBgR > 235 && rawBgG > 235 && rawBgB > 235
+        val isNearBlack = rawBgR < 22 && rawBgG < 22 && rawBgB < 22
+        val bgR = if (isNearWhite) 255 else if (isNearBlack) 0 else rawBgR
+        val bgG = if (isNearWhite) 255 else if (isNearBlack) 0 else rawBgG
+        val bgB = if (isNearWhite) 255 else if (isNearBlack) 0 else rawBgB
+        val bgLum = 0.299f * bgR + 0.587f * bgG + 0.114f * bgB
+        val isDark = bgLum < 120f
+        val bgHex = String.format("#%02X%02X%02X", bgR, bgG, bgB)
+
+        // 2. Sample interior 12x12 grid to extract the ORIGINAL TEXT INK COLOR (pixels strongly contrasting with bg)!
+        //    Preserves blue/pink/red colored titles & white-on-black dialogue naturally.
+        val ix1 = (x1 + (bw * 0.12f).roundToInt()).coerceIn(x1, x2 - 1)
+        val ix2 = (x2 - 1 - (bw * 0.12f).roundToInt()).coerceIn(ix1, x2 - 1)
+        val iy1 = (y1 + (bh * 0.12f).roundToInt()).coerceIn(y1, y2 - 1)
+        val iy2 = (y2 - 1 - (bh * 0.12f).roundToInt()).coerceIn(iy1, y2 - 1)
+
+        val inkPixels = ArrayList<Int>(64)
+        val gridSteps = 11
+        for (sy in 0..gridSteps) {
+            val py = iy1 + ((iy2 - iy1) * sy) / gridSteps
+            for (sx in 0..gridSteps) {
+                val px = ix1 + ((ix2 - ix1) * sx) / gridSteps
+                val rgb = image.getRGB(px, py)
+                val r = (rgb shr 16) and 0xFF
+                val g = (rgb shr 8) and 0xFF
+                val b = rgb and 0xFF
+                val dist = sqrt(((r - bgR) * (r - bgR) + (g - bgG) * (g - bgG) + (b - bgB) * (b - bgB)).toDouble())
+                if (dist >= 68.0) {
+                    inkPixels.add(rgb)
+                }
+            }
+        }
+
+        val textHex =
+            if (inkPixels.size >= 4) {
+                val iRs = IntArray(inkPixels.size) { (inkPixels[it] shr 16) and 0xFF }.also { it.sort() }
+                val iGs = IntArray(inkPixels.size) { (inkPixels[it] shr 8) and 0xFF }.also { it.sort() }
+                val iBs = IntArray(inkPixels.size) { inkPixels[it] and 0xFF }.also { it.sort() }
+                val iMid = inkPixels.size / 2
+                val tR = iRs[iMid]
+                val tG = iGs[iMid]
+                val tB = iBs[iMid]
+                val tLum = 0.299f * tR + 0.587f * tG + 0.114f * tB
+                if (abs(tLum - bgLum) >= 55f) {
+                    String.format("#%02X%02X%02X", tR, tG, tB)
+                } else {
+                    if (isDark) "#FAFAFA" else "#111111"
+                }
+            } else {
+                if (isDark) "#FAFAFA" else "#111111"
+            }
+
+        return ColorSample(
+            bgColorHex = bgHex,
+            textColorHex = textHex,
+            bgVariance = stdDev,
+            isDarkBg = isDark,
+        )
+    }
+
+    /**
+     * Sorts detected bubbles into natural comic reading order and assigns 1-based sequential IDs.
+     * - RTL (Manga): groups into horizontal rows/bands; within overlapping vertical bands, reads right-to-left.
+     * - LTR / WEBTOON: top-to-bottom; within overlapping vertical bands, reads left-to-right.
+     */
+    internal fun sortBubblesInReadingOrder(
+        bubbles: List<DetectedBubble>,
+        readingMode: String,
+    ): List<DetectedBubble> {
+        if (bubbles.isEmpty()) return emptyList()
+        val isRtl = readingMode.equals("RTL", ignoreCase = true)
+
+        // Group into vertical bands where boxes overlap vertically (or are within 3% page height)
+        val sortedByTop = bubbles.sortedBy { it.y }
+        val bands = ArrayList<MutableList<DetectedBubble>>()
+        for (b in sortedByTop) {
+            val bCenterY = b.y + b.height / 2f
+            val targetBand =
+                bands.lastOrNull { band ->
+                    val bandTop = band.minOf { it.y }
+                    val bandBottom = band.maxOf { it.y + it.height }
+                    val overlap = min(bandBottom, b.y + b.height) - max(bandTop, b.y)
+                    val minH = min(bandBottom - bandTop, b.height).coerceAtLeast(0.01f)
+                    overlap / minH >= 0.35f || abs(bCenterY - (bandTop + bandBottom) / 2f) < 0.03f
+                }
+            if (targetBand != null) {
+                targetBand.add(b)
+            } else {
+                bands.add(mutableListOf(b))
+            }
+        }
+
+        val ordered =
+            bands.flatMap { band ->
+                if (isRtl) {
+                    band.sortedByDescending { it.x + it.width / 2f }
+                } else {
+                    band.sortedBy { it.x + it.width / 2f }
+                }
+            }
+
+        return ordered.mapIndexed { idx, bubble -> bubble.copy(id = idx + 1) }
+    }
+}

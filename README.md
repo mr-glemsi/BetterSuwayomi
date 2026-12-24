@@ -9,13 +9,14 @@
 
 ## Features Added in BetterSuwayomi
 
-### Local AI Upscaling & Manga Colorization
+### Local AI Upscaling, Colorization & Live Translation
 
+- **Live Manga & Webtoon Translation** — Translate speech bubbles directly inside the reader with multi-provider routing and fallback, downloadable local bubble detection and OCR models, per-series glossaries, inline bubble editing, webtoon seam stitching, and instant translation caching.
 - **AI Upscaling (2x)** — Sharpen low-resolution manga and webtoons locally on your GPU with on-demand models (IllustrationJaNai V3, Waifu2x, and AnimeSharp V3), fast batch processing, and full tall-strip support.
 - **Halo-Free Adaptive Sharpness** — Instant GPU edge sharpening (`Low`, `Medium`, `High`) for crisp line art even at 100% zoom, standalone or layered on top of AI Upscale.
 - **Server-Side AI Manga Colorization** — Colorize black-and-white manga locally on your GPU with 4 on-demand models (including cover-referenced character color consistency) that automatically skip already-colored pages and work identically in every browser.
-- **AI Hub & Hardware Profiler** — Dedicated **Settings → AI** page that checks your GPU/VRAM compatibility before downloading any model, lets you benchmark models, toggle which installed models appear in the reader sidebar, configure lookahead buffers, and protect against GPU overload.
-- **Live Reader AI Indicators** — Separate bottom-left progress bars for upscaling and colorization, plus clean 2px status lines above the reader progress bar showing which pages are ready or processing.
+- **AI Hub & Hardware Profiler** — Dedicated tabbed **Settings → AI** page for Upscaling, Colorization, and Live Translation with GPU/VRAM checks, model benchmarks, reader visibility toggles, lookahead buffers, and GPU overload protection.
+- **Live Reader AI Indicators** — Separate bottom-left progress bars for upscaling, colorization, and translation, plus clean 2px status lines above the reader progress bar showing which pages are ready or processing.
 
 <br>
 
@@ -30,7 +31,7 @@
 ### Discovery, Search & Cloudflare
 
 - **Unified Discover & Smarter Search** — Single **Discover** feed with cross-source filters, grouped multi-source title picker, and improved **Global Search** matching.
-- **Built-In Cloudflare Manager** — Dedicated scan & verification screen with automatic same-domain multi-language grouping (`TR, EN, +8`), Client Hints, and per-domain User-Agent pinning.
+- **Built-In Cloudflare Manager** — Dedicated scan & verification screen with automatic silent background clearance solving and proactive refresh, same-domain multi-language grouping (`TR, EN, +8`), Client Hints, and per-domain User-Agent pinning.
 - **WebView Ad & Popup Blocker** — Built-in ad, popup, and alert blocking with per-site toggles and automatic WebSocket reconnect.
 
 <br>
@@ -57,9 +58,9 @@ Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-gl
 
 | Package | Description |
 | --- | --- |
-| **`BetterSuwayomi-v1.0.9-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
-| **`BetterSuwayomi-v1.0.9-win-x64.zip`** | Windows portable archive (requires Java 21+). |
-| **`BetterSuwayomi-Server-v1.0.9.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.0.9.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
+| **`BetterSuwayomi-v1.1.0-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
+| **`BetterSuwayomi-v1.1.0-win-x64.zip`** | Windows portable archive (requires Java 21+). |
+| **`BetterSuwayomi-Server-v1.1.0.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.1.0.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
 
 ---
 

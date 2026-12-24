@@ -25,6 +25,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import suwayomi.tachidesk.global.impl.KcefCloudflareSolver
 import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.server.util.buildSocksProxyUrl
 import uy.kohesive.injekt.injectLazy
@@ -62,6 +63,11 @@ class CloudflareInterceptor(
                 originalResponse.header("cf-mitigated"),
             )
         ) {
+            if (originalResponse.isSuccessful &&
+                network.cookieStore.get(originalRequest.url).any { it.name in COOKIE_NAMES }
+            ) {
+                KcefCloudflareSolver.maybeScheduleProactiveRefresh(originalRequest.url)
+            }
             return originalResponse
         }
 
@@ -96,6 +102,26 @@ class CloudflareInterceptor(
 
         if (!serverConfig.flareSolverrEnabled.value) {
             currentResponse.close()
+            if (KcefCloudflareSolver.isAvailable()) {
+                val solveResult = KcefCloudflareSolver.solveForRequest(currentRequest.url)
+                if (solveResult is KcefCloudflareSolver.SolveResult.Success) {
+                    val retriedRequest =
+                        CFClearance.buildRequestWithStoredCookies(
+                            request = currentRequest,
+                            userAgent = solveResult.userAgent,
+                        )
+                    val retriedResponse = chain.proceed(retriedRequest)
+                    if (!isCloudflareChallenge(
+                            retriedResponse.code,
+                            retriedResponse.header("Server"),
+                            retriedResponse.header("cf-mitigated"),
+                        )
+                    ) {
+                        return retriedResponse
+                    }
+                    retriedResponse.close()
+                }
+            }
             val url = currentRequest.url.toString()
             throw CloudflareChallengeException(
                 url = url,
