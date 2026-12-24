@@ -169,6 +169,9 @@ object WebInterfaceManager {
 
     private var serveWebUI: () -> Unit = {}
 
+    @Volatile
+    private var spaRootRegistered = false
+
     fun setup(config: JavalinConfig) {
         if (!serverConfig.webUIEnabled.value) {
             return
@@ -187,11 +190,27 @@ object WebInterfaceManager {
         serveWebUI = {
             val updatedServableRoot = createServableRoot()
             config.spaRoot.addFile(ServerSubpath.asRootPath(), "$updatedServableRoot/index.html", Location.EXTERNAL)
+            spaRootRegistered = true
 
             logger.info {
                 "Serving SPA files for ${serverConfig.webUIFlavor.value}" +
                     if (ServerSubpath.isDefined()) " under subpath '${ServerSubpath.normalized()}'" else ""
             }
+        }
+
+        // Register SPA synchronously before Javalin binds the port whenever local WebUI files exist,
+        // preventing "Endpoint GET / not found" on startup.
+        val hasLocalIndex = File(applicationDirs.webUIRoot, "index.html").isFile
+        if (serverConfig.webUIFlavor.value == WebUIFlavor.CUSTOM) {
+            if (hasLocalIndex) {
+                serveWebUI()
+            }
+            isSetupComplete.value = true
+            return
+        }
+
+        if (hasLocalIndex) {
+            serveWebUI()
         }
 
         @OptIn(DelicateCoroutinesApi::class)
@@ -201,11 +220,27 @@ object WebInterfaceManager {
         }
     }
 
+    private fun computeWebUIStamp(originalDir: File): String {
+        var fileCount = 0L
+        var totalBytes = 0L
+        var maxModified = 0L
+        originalDir.walkTopDown().forEach { file ->
+            if (file.isFile) {
+                fileCount++
+                totalBytes += file.length()
+                val mod = file.lastModified()
+                if (mod > maxModified) maxModified = mod
+            }
+        }
+        val indexFile = File(originalDir, "index.html")
+        return "${originalDir.canonicalPath}|${ServerSubpath.normalized()}|$fileCount|$totalBytes|$maxModified|${indexFile.length()}|${indexFile.lastModified()}"
+    }
+
     private fun createServableRoot(): String {
-        val tempWebUIRoot = createServableDirectory()
+        val (tempWebUIRoot, copiedFresh) = createServableDirectory()
         val orgIndexHtml = File("$tempWebUIRoot/index.html")
 
-        if (ServerSubpath.isDefined() && orgIndexHtml.exists()) {
+        if (copiedFresh && ServerSubpath.isDefined() && orgIndexHtml.exists()) {
             val originalIndexHtml = orgIndexHtml.readText()
             val subpathInjectionBaseTag = "<base href=\"${ServerSubpath.asRootPath()}\">"
 
@@ -221,19 +256,36 @@ object WebInterfaceManager {
         return tempWebUIRoot
     }
 
-    private fun createServableDirectory(): String {
-        val originalWebUIRoot = applicationDirs.webUIRoot
-        val tempWebUIRoot = applicationDirs.webUIServe
+    private fun createServableDirectory(): Pair<String, Boolean> {
+        val originalDir = File(applicationDirs.webUIRoot)
+        val tempDir = File(applicationDirs.webUIServe)
+        val stampFile = File(tempDir, ".serve-stamp")
+        val targetIndex = File(tempDir, "index.html")
 
-        File(tempWebUIRoot).deleteRecursively()
-        File(tempWebUIRoot).mkdirs()
+        val currentStamp = runCatching { computeWebUIStamp(originalDir) }.getOrNull()
+        if (currentStamp != null &&
+            targetIndex.isFile &&
+            stampFile.isFile &&
+            runCatching { stampFile.readText() }.getOrNull() == currentStamp
+        ) {
+            logger.debug { "Reusing up-to-date servable WebUI directory at: ${tempDir.path}" }
+            return tempDir.canonicalPath to false
+        }
 
-        File(originalWebUIRoot).copyRecursively(File(tempWebUIRoot), overwrite = true)
+        tempDir.deleteRecursively()
+        tempDir.mkdirs()
 
-        logger.debug { "Created servable WebUI directory at: $tempWebUIRoot" }
+        if (originalDir.exists()) {
+            originalDir.copyRecursively(tempDir, overwrite = true)
+        }
+        if (currentStamp != null) {
+            runCatching { stampFile.writeText(currentStamp) }
+        }
+
+        logger.debug { "Created servable WebUI directory at: ${tempDir.path}" }
 
         // Return canonical path to avoid Jetty alias issues
-        return File(tempWebUIRoot).canonicalPath
+        return tempDir.canonicalPath to true
     }
 
     private fun updateServedWebUIInfo(flavor: WebUIFlavor) {
@@ -329,7 +381,9 @@ object WebInterfaceManager {
             val currentVersion = getLocalVersion()
 
             log.info { "found webUI files - version= $currentVersion" }
-            serveWebUI()
+            if (!spaRootRegistered) {
+                serveWebUI()
+            }
 
             val hasFlavorChanged = flavor.uiName != servedFlavor.uiName
             if (hasFlavorChanged) {

@@ -180,7 +180,7 @@ object JavalinSetup {
                     }
                     if (serverConfig.initialOpenInBrowserEnabled.value) {
                         scope.launch {
-                            withTimeoutOrNull(10.seconds) {
+                            withTimeoutOrNull(60.seconds) {
                                 WebInterfaceManager.isSetupComplete.first { it }
                             }
                             Browser.openInBrowser()

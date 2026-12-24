@@ -58,9 +58,9 @@ Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-gl
 
 | Package | Description |
 | --- | --- |
-| **`BetterSuwayomi-v1.1.0-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
-| **`BetterSuwayomi-v1.1.0-win-x64.zip`** | Windows portable archive (requires Java 21+). |
-| **`BetterSuwayomi-Server-v1.1.0.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.1.0.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
+| **`BetterSuwayomi-v1.1.1-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
+| **`BetterSuwayomi-v1.1.1-win-x64.zip`** | Windows portable archive (requires Java 21+). |
+| **`BetterSuwayomi-Server-v1.1.1.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.1.1.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
 
 ---
 
