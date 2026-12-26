@@ -16,8 +16,8 @@ import io.javalin.apibuilder.ApiBuilder.post
 import io.javalin.apibuilder.ApiBuilder.put
 import suwayomi.tachidesk.manga.controller.ExtensionController
 import suwayomi.tachidesk.manga.controller.MangaController
+import suwayomi.tachidesk.manga.controller.OcrController
 import suwayomi.tachidesk.manga.controller.TrackController
-import suwayomi.tachidesk.manga.controller.TranslationController
 
 object MangaAPI {
     fun defineEndpoints() {
@@ -38,22 +38,14 @@ object MangaAPI {
             post("cancel", MangaController.aiCancelJobs)
             post("evict-chapter/{chapterId}", MangaController.aiEvictChapter)
 
-            path("translate") {
-                post("batch", TranslationController.translateBatch)
-                post("cancel", TranslationController.cancelJobs)
-                get("providers", TranslationController.getProviders)
-                put("providers", TranslationController.saveProviders)
-                post("providers/{id}/test", TranslationController.testProvider)
-                get("models", TranslationController.getModels)
-                post("models/{modelId}/download", TranslationController.downloadModel)
-                delete("models/{modelId}", TranslationController.deleteModel)
-                patch("cache/{chapterId}/{pageIndex}/{bubbleId}", TranslationController.patchCachedBubble)
-                delete("cache/{chapterId}", TranslationController.deleteChapterCache)
-                get("memory/{mangaId}", TranslationController.getSeriesMemory)
-                put("memory/{mangaId}/glossary", TranslationController.upsertGlossary)
-                delete("memory/{mangaId}/glossary/{entryId}", TranslationController.deleteGlossary)
-                post("memory/{mangaId}/import", TranslationController.importSeriesMemory)
-                get("ollama/models", TranslationController.listOllamaModels)
+            path("ocr") {
+                post("batch", OcrController.ocrBatch)
+                post("cancel", OcrController.cancelJobs)
+                get("models", OcrController.getModels)
+                post("models/{modelId}/download", OcrController.downloadModel)
+                delete("models/{modelId}", OcrController.deleteModel)
+                delete("cache/{chapterId}", OcrController.deleteChapterCache)
+                delete("cache", OcrController.clearAllCache)
             }
         }
 

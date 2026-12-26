@@ -31,43 +31,72 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Optional local ONNX OCR engine used when:
- * 1. User configures Text-only providers (DeepL, Groq Text, Cloudflare, Ollama Text), OR
- * 2. Vision APIs are rate-limited / offline / SAFETY-blocked and router falls back to Local OCR -> Text/Ollama.
- *
- * Supports:
- * - `pp-ocr-rec` (PP-OCRv4 multilingual ONNX + character dict, ~15 MB) for KO/EN/ES/ZH/Latin
- * - `manga-ocr` (Japanese vertical/furigana ONNX pack) for JA
+ * Local ONNX PP-OCRv4 line recognizer used to turn detected speech bubbles into
+ * selectable, line-aligned HTML text layers compatible with browser translate extensions.
  */
 object LocalOcrService {
     private val logger = KotlinLogging.logger {}
     private val applicationDirs: ApplicationDirs by lazy { Injekt.get() }
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
 
-    const val MODEL_PP_OCR_REC = "pp-ocr-rec"
-    const val MODEL_MANGA_OCR = "manga-ocr"
+    const val MODEL_PP_OCR_EN = "pp-ocr-en"
+    const val MODEL_PP_OCR_LATIN = "pp-ocr-latin"
+    const val MODEL_PP_OCR_KO = "pp-ocr-rec"
+    const val MODEL_PP_OCR_MULTI = "pp-ocr-v5-multi"
 
     private data class OcrModelSpec(
         val id: String,
         val name: String,
         val description: String,
+        val required: Boolean,
         val expectedSizeBytes: Long,
         val minValidSizeBytes: Long,
-        val files: List<Pair<String, String>>, // fileName -> download URL
+        val files: List<Pair<String, String>>,
     )
 
     private val specs =
         listOf(
             OcrModelSpec(
-                id = MODEL_PP_OCR_REC,
-                name = "PP-OCRv4 Local OCR (KO/EN/ES/ZH)",
-                description = "Optional lightweight ONNX text recognizer (~15 MB) for DeepL, Text LLMs, and 100% offline Ollama fallback.",
-                expectedSizeBytes = 15_500_000L,
+                id = MODEL_PP_OCR_EN,
+                name = "PP-OCRv5 English (Recommended)",
+                description = "Fast, high-accuracy PP-OCRv5 English comic & webtoon recognizer (~7.8 MB).",
+                required = false,
+                expectedSizeBytes = 7_840_000L,
+                minValidSizeBytes = 2_000_000L,
+                files =
+                    listOf(
+                        "rec.onnx" to "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx",
+                        "dict.txt" to "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt",
+                    ),
+            ),
+            OcrModelSpec(
+                id = MODEL_PP_OCR_LATIN,
+                name = "PP-OCRv5 Latin (TR / ES / FR / DE / PT)",
+                description = "Multilingual PP-OCRv5 Latin-script recognizer with diacritics (~7.9 MB).",
+                required = false,
+                expectedSizeBytes = 7_870_000L,
+                minValidSizeBytes = 2_000_000L,
+                files =
+                    listOf(
+                        "rec.onnx" to "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx",
+                        "dict.txt" to "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt",
+                    ),
+            ),
+            OcrModelSpec(
+                id = MODEL_PP_OCR_KO,
+                name = "PP-OCRv5 Korean (KO / EN)",
+                description = "PP-OCRv5 Korean and English manhwa text recognizer (~13.4 MB).",
+                required = false,
+                expectedSizeBytes = 13_450_000L,
                 minValidSizeBytes = 2_000_000L,
                 files =
                     listOf(
@@ -76,31 +105,59 @@ object LocalOcrService {
                     ),
             ),
             OcrModelSpec(
-                id = MODEL_MANGA_OCR,
-                name = "Manga-OCR Local Japanese OCR (JA)",
-                description = "Optional Japanese vertical & furigana ONNX recognizer for offline manga OCR.",
-                expectedSizeBytes = 110_000_000L,
-                minValidSizeBytes = 10_000_000L,
+                id = MODEL_PP_OCR_MULTI,
+                name = "PP-OCRv5 Multilingual (EN / JA / ZH)",
+                description = "Full PP-OCRv5 multilingual recognizer covering English, Japanese, and Chinese (~84 MB).",
+                required = false,
+                expectedSizeBytes = 84_550_000L,
+                minValidSizeBytes = 20_000_000L,
                 files =
                     listOf(
-                        "encoder_model.onnx" to "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/encoder_model.onnx",
-                        "decoder_model.onnx" to "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/decoder_model.onnx",
-                        "vocab.txt" to "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt",
+                        "rec.onnx" to "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx",
+                        "dict.txt" to "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt",
                     ),
             ),
         )
 
+    private data class LoadedModel(
+        val session: OrtSession,
+        val dict: List<String>,
+    )
+
+    internal data class LineSlice(
+        val image: BufferedImage,
+        /** Normalized [0..1] box relative to the full page image. */
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+        /** Deskewed local pixel rectangle relative to the crop center (used for exact post-OCR rotated recentering). */
+        val localX: Float = 0f,
+        val localY: Float = 0f,
+        val localW: Float = 0f,
+        val localH: Float = 0f,
+    )
+
+    internal data class BubbleSlicePlan(
+        val bubbleId: Int,
+        val slices: List<LineSlice>,
+        val angleDeg: Float,
+        val cropCenterX: Float,
+        val cropCenterY: Float,
+    )
+
+    private data class SkewEstimate(
+        val angleDeg: Float,
+        val bestScore: Float,
+        val zeroScore: Float,
+    )
+
     private val downloadMutex = Mutex()
     private val sessionMutex = Mutex()
+    private val loadedModels = ConcurrentHashMap<String, LoadedModel>()
     private val downloadingMap = ConcurrentHashMap<String, AtomicBoolean>()
     private val progressMap = ConcurrentHashMap<String, AtomicInteger>()
     private val errorMap = ConcurrentHashMap<String, String>()
-
-    @Volatile
-    private var ppOcrSession: OrtSession? = null
-
-    @Volatile
-    private var ppOcrDict: List<String>? = null
 
     fun supportsModelId(modelId: String): Boolean = specs.any { it.id == modelId }
 
@@ -113,9 +170,26 @@ object LocalOcrService {
         return mainFile.isFile && mainFile.length() >= spec.minValidSizeBytes
     }
 
-    fun isAnyOcrInstalled(): Boolean = isModelInstalled(MODEL_PP_OCR_REC) || isModelInstalled(MODEL_MANGA_OCR)
+    /**
+     * Picks the best installed OCR model for [ocrLang] (`en`, `latin`, `ko`, `auto`).
+     * Falls back to any other installed PP-OCR model so users aren't blocked after installing one pack.
+     */
+    internal fun resolveModelId(
+        ocrLang: String,
+        isInstalled: (String) -> Boolean = ::isModelInstalled,
+    ): String? {
+        val preferredOrder =
+            when (ocrLang.lowercase().trim()) {
+                "en", "eng", "english" -> listOf(MODEL_PP_OCR_EN, MODEL_PP_OCR_MULTI, MODEL_PP_OCR_LATIN, MODEL_PP_OCR_KO)
+                "latin", "tr", "es", "fr", "de", "pt", "it" -> listOf(MODEL_PP_OCR_LATIN, MODEL_PP_OCR_EN, MODEL_PP_OCR_MULTI, MODEL_PP_OCR_KO)
+                "ko", "kor", "korean" -> listOf(MODEL_PP_OCR_KO, MODEL_PP_OCR_MULTI, MODEL_PP_OCR_EN, MODEL_PP_OCR_LATIN)
+                "ja", "jp", "zh", "multi" -> listOf(MODEL_PP_OCR_MULTI, MODEL_PP_OCR_EN, MODEL_PP_OCR_KO, MODEL_PP_OCR_LATIN)
+                else -> listOf(MODEL_PP_OCR_EN, MODEL_PP_OCR_MULTI, MODEL_PP_OCR_LATIN, MODEL_PP_OCR_KO)
+            }
+        return preferredOrder.firstOrNull(isInstalled)
+    }
 
-    fun getModelStatuses(): List<TranslationModelStatus> =
+    fun getModelStatuses(): List<OcrModelStatus> =
         specs.map { spec ->
             val dir = modelDir(spec.id)
             val installed = isModelInstalled(spec.id)
@@ -125,11 +199,11 @@ object LocalOcrService {
                 } else {
                     0L
                 }
-            TranslationModelStatus(
+            OcrModelStatus(
                 id = spec.id,
                 name = spec.name,
                 description = spec.description,
-                required = false,
+                required = spec.required,
                 installed = installed,
                 downloading = downloadingMap[spec.id]?.get() ?: false,
                 downloadProgress = if (installed) 100 else (progressMap[spec.id]?.get() ?: 0),
@@ -140,7 +214,7 @@ object LocalOcrService {
             )
         }
 
-    suspend fun downloadModel(modelId: String): TranslationModelStatus {
+    suspend fun downloadModel(modelId: String): OcrModelStatus {
         val spec = specs.firstOrNull { it.id == modelId } ?: throw IllegalArgumentException("Unknown OCR model: $modelId")
         if (isModelInstalled(modelId)) return getModelStatuses().first { it.id == modelId }
 
@@ -203,13 +277,11 @@ object LocalOcrService {
         }
     }
 
-    suspend fun deleteModel(modelId: String): TranslationModelStatus {
+    suspend fun deleteModel(modelId: String): OcrModelStatus {
         require(supportsModelId(modelId)) { "Unknown OCR model: $modelId" }
         sessionMutex.withLock {
-            if (modelId == MODEL_PP_OCR_REC) {
-                runCatching { ppOcrSession?.close() }
-                ppOcrSession = null
-                ppOcrDict = null
+            loadedModels.remove(modelId)?.let { loaded ->
+                runCatching { loaded.session.close() }
             }
         }
         withContext(Dispatchers.IO) {
@@ -220,24 +292,16 @@ object LocalOcrService {
         return getModelStatuses().first { it.id == modelId }
     }
 
-    private suspend fun ensurePpOcrLoaded(): Pair<OrtSession, List<String>> {
-        val existingSess = ppOcrSession
-        val existingDict = ppOcrDict
-        if (existingSess != null && existingDict != null) return existingSess to existingDict
-
+    private suspend fun ensureModelLoaded(modelId: String): LoadedModel {
+        loadedModels[modelId]?.let { return it }
         return sessionMutex.withLock {
-            val s2 = ppOcrSession
-            val d2 = ppOcrDict
-            if (s2 != null && d2 != null) return@withLock s2 to d2
-
-            if (!isModelInstalled(MODEL_PP_OCR_REC)) {
-                throw IllegalStateException(
-                    "Local OCR model (PP-OCRv4) is not installed. Download it in Settings > AI Models & GPU to use DeepL or Text-only / Offline providers.",
-                )
+            loadedModels[modelId]?.let { return@withLock it }
+            if (!isModelInstalled(modelId)) {
+                throw IllegalStateException("OCR model $modelId is not installed.")
             }
             val env = OnnxRuntimeHost.getOrCreateEnv()
             withContext(Dispatchers.IO) {
-                val dir = modelDir(MODEL_PP_OCR_REC)
+                val dir = modelDir(modelId)
                 val sess = OnnxRuntimeHost.createOrtSession(env, File(dir, "rec.onnx"), preferGpu = true)
                 val dictLines =
                     File(dir, "dict.txt")
@@ -245,104 +309,672 @@ object LocalOcrService {
                         ?.readLines()
                         ?.map { it.trimEnd('\r', '\n') }
                         ?: emptyList()
-                // CTC blank token is index 0; dictionary tokens start at index 1
+                // CTC blank token is index 0; dictionary tokens start at index 1; space token appended last
                 val fullDict = listOf("") + dictLines + listOf(" ")
-                ppOcrSession = sess
-                ppOcrDict = fullDict
-                sess to fullDict
+                val loaded = LoadedModel(sess, fullDict)
+                loadedModels[modelId] = loaded
+                loaded
             }
         }
     }
 
     /**
-     * Recognizes text inside a list of cropped bubble images using the installed local ONNX OCR model.
-     * Returns a map of `globalBubbleId -> recognizedText`.
+     * Recognizes text inside each detected bubble, returning line-aligned [OcrBubble]s
+     * plus the model ID used.
      */
-    suspend fun recognizeBubbles(
-        items: List<CollageBubbleItem>,
-        sourceLang: String,
-    ): Map<Int, String> {
-        if (items.isEmpty()) return emptyMap()
-        val (sess, dict) = ensurePpOcrLoaded()
-        val env = OnnxRuntimeHost.getOrCreateEnv()
-        val result = LinkedHashMap<Int, String>(items.size)
+    suspend fun recognizePageBubbles(
+        image: BufferedImage,
+        bubbles: List<DetectedBubble>,
+        ocrLang: String,
+    ): Pair<List<OcrBubble>, String> {
+        val modelId =
+            resolveModelId(ocrLang)
+                ?: throw IllegalStateException(
+                    "No local OCR model installed. Download PP-OCRv4 English (or Latin/Korean) in Settings → AI Models & GPU → Text Layer (OCR).",
+                )
+        if (bubbles.isEmpty()) return emptyList<OcrBubble>() to modelId
 
+        val loaded = ensureModelLoaded(modelId)
+        val env = OnnxRuntimeHost.getOrCreateEnv()
+        val outBubbles = ArrayList<OcrBubble>(bubbles.size)
+
+        val allPlans = ArrayList<BubbleSlicePlan>(bubbles.size)
+        for (bubble in bubbles) {
+            val x1 = (bubble.x * image.width).roundToInt().coerceIn(0, image.width - 1)
+            val y1 = (bubble.y * image.height).roundToInt().coerceIn(0, image.height - 1)
+            val x2 = ((bubble.x + bubble.width) * image.width).roundToInt().coerceIn(x1 + 1, image.width)
+            val y2 = ((bubble.y + bubble.height) * image.height).roundToInt().coerceIn(y1 + 1, image.height)
+            val crop = image.getSubimage(x1, y1, x2 - x1, y2 - y1)
+            val plan =
+                planBubbleSlices(
+                    bubbleId = bubble.id,
+                    crop = crop,
+                    cropOriginX = x1,
+                    cropOriginY = y1,
+                    pageWidth = image.width,
+                    pageHeight = image.height,
+                    isDarkBg = bubble.isDarkBg,
+                    bgColorHex = bubble.bgColorHex,
+                )
+            allPlans.add(plan)
+        }
+
+        val flatSlices = allPlans.flatMap { it.slices }
+        if (flatSlices.isEmpty()) return emptyList<OcrBubble>() to modelId
+
+        val recognizedTexts = arrayOfNulls<String>(flatSlices.size)
         OnnxRuntimeHost.inferenceSemaphore.withPermit {
             withContext(Dispatchers.IO) {
-                for (item in items) {
-                    val crop = extractBubbleCrop(item)
-                    val lines = sliceHorizontalTextLines(crop)
-                    val recognizedLines =
-                        lines.mapNotNull { lineImg ->
-                            runCatching { recognizeSingleLinePpOcr(env, sess, dict, lineImg) }
-                                .getOrNull()
-                                ?.trim()
-                                ?.takeIf { it.isNotEmpty() }
+                // Sort indices by aspect ratio so padded widths inside each batch are tightly matched
+                val sortedIndices =
+                    flatSlices.indices.sortedBy { idx ->
+                        val img = flatSlices[idx].image
+                        img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
+                    }
+                val batchSize = 8
+                var offset = 0
+                while (offset < sortedIndices.size) {
+                    val end = min(sortedIndices.size, offset + batchSize)
+                    val chunkIndices = sortedIndices.subList(offset, end)
+                    val chunkImages = chunkIndices.map { flatSlices[it].image }
+                    val batchResults =
+                        runCatching { recognizeLineBatch(env, loaded.session, loaded.dict, chunkImages) }
+                            .getOrNull()
+                    if (batchResults != null && batchResults.size == chunkIndices.size) {
+                        for (i in chunkIndices.indices) {
+                            recognizedTexts[chunkIndices[i]] = batchResults[i]
                         }
-                    val joined = recognizedLines.joinToString(" ").trim()
-                    if (joined.isNotEmpty()) {
-                        result[item.globalId] = joined
+                    } else {
+                        for (idx in chunkIndices) {
+                            recognizedTexts[idx] =
+                                runCatching { recognizeSingleLine(env, loaded.session, loaded.dict, flatSlices[idx].image) }
+                                    .getOrNull()
+                        }
+                    }
+                    offset = end
+                }
+            }
+        }
+
+        val invW = 1f / image.width.coerceAtLeast(1)
+        val invH = 1f / image.height.coerceAtLeast(1)
+        var cursor = 0
+        for ((bubbleIdx, plan) in allPlans.withIndex()) {
+            val bubble = bubbles[bubbleIdx]
+            val kept = ArrayList<Pair<LineSlice, String>>(plan.slices.size)
+            for (slice in plan.slices) {
+                val txt = recognizedTexts[cursor++]?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                kept.add(slice to txt)
+            }
+            if (kept.isEmpty()) continue
+
+            val angleDeg = if (abs(plan.angleDeg) >= 0.5f) (plan.angleDeg * 10f).roundToInt() / 10f else 0f
+            val recognizedLines =
+                if (angleDeg == 0f) {
+                    kept.map { (slice, txt) ->
+                        OcrLine(
+                            x = slice.x,
+                            y = slice.y,
+                            width = slice.width,
+                            height = slice.height,
+                            text = txt,
+                        )
+                    }
+                } else {
+                    // Recenter kept lines around the exact rotated page center of their combined text block
+                    // so CSS `transform: rotate(angle)` around `transform-origin: center` lands 1:1 on the tilted text.
+                    val minLx = kept.minOf { it.first.localX }
+                    val minLy = kept.minOf { it.first.localY }
+                    val maxLx = kept.maxOf { it.first.localX + it.first.localW }
+                    val maxLy = kept.maxOf { it.first.localY + it.first.localH }
+                    val tbLocalCx = (minLx + maxLx) * 0.5f
+                    val tbLocalCy = (minLy + maxLy) * 0.5f
+                    val rad = Math.toRadians(angleDeg.toDouble())
+                    val cosR = cos(rad).toFloat()
+                    val sinR = sin(rad).toFloat()
+                    val pageTbCx = plan.cropCenterX + tbLocalCx * cosR - tbLocalCy * sinR
+                    val pageTbCy = plan.cropCenterY + tbLocalCx * sinR + tbLocalCy * cosR
+                    kept.map { (slice, txt) ->
+                        OcrLine(
+                            x = (pageTbCx + (slice.localX - tbLocalCx)) * invW,
+                            y = (pageTbCy + (slice.localY - tbLocalCy)) * invH,
+                            width = slice.localW * invW,
+                            height = slice.localH * invH,
+                            text = txt,
+                        )
+                    }
+                }
+
+            val joinedText = recognizedLines.joinToString(" ") { it.text }.trim()
+            if (joinedText.isNotEmpty()) {
+                outBubbles.add(
+                    OcrBubble(
+                        id = bubble.id,
+                        x = bubble.x,
+                        y = bubble.y,
+                        width = bubble.width,
+                        height = bubble.height,
+                        text = joinedText,
+                        lines = recognizedLines,
+                        bgColorHex = bubble.bgColorHex,
+                        textColorHex = bubble.textColorHex,
+                        isDarkBg = bubble.isDarkBg,
+                        angle = angleDeg,
+                    ),
+                )
+            }
+        }
+        return outBubbles to modelId
+    }
+
+    /**
+     * Estimates skew angle via ink projection profile sharpness, deskewing tilted bubbles
+     * before slicing so diagonal comic lettering splits into clean horizontal lines for PP-OCR.
+     */
+    internal fun planBubbleSlices(
+        bubbleId: Int,
+        crop: BufferedImage,
+        cropOriginX: Int,
+        cropOriginY: Int,
+        pageWidth: Int,
+        pageHeight: Int,
+        isDarkBg: Boolean = false,
+        bgColorHex: String = "#FFFFFF",
+    ): BubbleSlicePlan {
+        val cropCenterX = cropOriginX + crop.width * 0.5f
+        val cropCenterY = cropOriginY + crop.height * 0.5f
+        val zeroSlices = sliceHorizontalTextLines(crop, cropOriginX, cropOriginY, pageWidth, pageHeight, isDarkBg)
+
+        if (crop.width < 28 || crop.height < 24) {
+            return BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
+        }
+
+        val rawSkew = estimateSkewAngleDeg(crop, isDarkBg)
+        // If standard ink threshold still left a tall merged block (e.g. tilted + motion-blurred shout text),
+        // also check skew on stricter core-ink pixels so gray motion-blur halos cannot flatten the angle profile.
+        val hasTallMerged = zeroSlices.any { it.localH >= 48f && (it.localW / it.localH) < 6.0f }
+        val skew =
+            if (hasTallMerged && abs(rawSkew.angleDeg) < 3.0f) {
+                val coreThr = if (isDarkBg) 175 else 95
+                val coreSkew = estimateSkewAngleDeg(crop, isDarkBg, coreThr)
+                if (abs(coreSkew.angleDeg) >= 3.0f && coreSkew.zeroScore > 0f && coreSkew.bestScore >= coreSkew.zeroScore * 1.15f) {
+                    coreSkew
+                } else {
+                    rawSkew
+                }
+            } else {
+                rawSkew
+            }
+        if (abs(skew.angleDeg) < 3.0f || skew.zeroScore <= 0f || skew.bestScore < skew.zeroScore * 1.15f) {
+            return BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
+        }
+
+        val rotImg = rotateCropForDeskew(crop, skew.angleDeg, bgColorHex, isDarkBg)
+        val rotSlices =
+            sliceCropIntoLocalLines(
+                crop = rotImg,
+                pageCenterX = cropCenterX,
+                pageCenterY = cropCenterY,
+                pageWidth = pageWidth,
+                pageHeight = pageHeight,
+                isDarkBg = isDarkBg,
+            )
+
+        val zeroAvgH = zeroSlices.map { it.localH }.average()
+        val rotAvgH = rotSlices.map { it.localH }.average()
+        val improves =
+            rotSlices.isNotEmpty() &&
+                (
+                    rotSlices.size > zeroSlices.size ||
+                        (rotSlices.size == zeroSlices.size && (rotAvgH <= zeroAvgH * 0.90 || skew.bestScore >= skew.zeroScore * 1.35f))
+                )
+
+        return if (improves) {
+            BubbleSlicePlan(bubbleId, rotSlices, skew.angleDeg, cropCenterX, cropCenterY)
+        } else {
+            BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
+        }
+    }
+
+    private fun estimateSkewAngleDeg(
+        crop: BufferedImage,
+        isDarkBg: Boolean,
+        lumThreshold: Int = if (isDarkBg) 130 else 145,
+    ): SkewEstimate {
+        val w = crop.width
+        val h = crop.height
+        val pixels = IntArray(w * h)
+        crop.getRGB(0, 0, w, h, pixels, 0, w)
+
+        val margin = if (w > 10 && h > 10) 1 else 0
+        var totalInk = 0
+        for (y in margin until (h - margin)) {
+            val rowOff = y * w
+            for (x in margin until (w - margin)) {
+                val rgb = pixels[rowOff + x]
+                val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                if (if (isDarkBg) lum > lumThreshold else lum < lumThreshold) {
+                    totalInk++
+                }
+            }
+        }
+        if (totalInk < 24) return SkewEstimate(0f, 0f, 0f)
+
+        val stride = max(1, totalInk / 1400)
+        val cap = (totalInk / stride) + 2
+        val ptsX = FloatArray(cap)
+        val ptsY = FloatArray(cap)
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        var count = 0
+        var seen = 0
+        for (y in margin until (h - margin)) {
+            val rowOff = y * w
+            for (x in margin until (w - margin)) {
+                val rgb = pixels[rowOff + x]
+                val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                if (if (isDarkBg) lum > lumThreshold else lum < lumThreshold) {
+                    if (seen % stride == 0 && count < cap) {
+                        ptsX[count] = x - cx
+                        ptsY[count] = y - cy
+                        count++
+                    }
+                    seen++
+                }
+            }
+        }
+        if (count < 16) return SkewEstimate(0f, 0f, 0f)
+
+        val halfSpan = (w + h) * 0.52f
+        val binSize = 2.0f
+        val numBins = ((halfSpan * 2f) / binSize).toInt() + 4
+        val bins = IntArray(numBins)
+
+        fun scoreAngle(deg: Float): Float {
+            bins.fill(0)
+            val rad = Math.toRadians(deg.toDouble())
+            val sinR = sin(rad).toFloat()
+            val cosR = cos(rad).toFloat()
+            for (i in 0 until count) {
+                val yProj = -ptsX[i] * sinR + ptsY[i] * cosR
+                val b = ((yProj + halfSpan) / binSize).toInt().coerceIn(0, numBins - 1)
+                bins[b]++
+            }
+            var sqSum = 0.0
+            var gradSum = 0.0
+            for (b in 0 until numBins) {
+                val v = bins[b].toDouble()
+                sqSum += v * v
+                if (b > 0) {
+                    val d = v - bins[b - 1].toDouble()
+                    gradSum += d * d
+                }
+            }
+            return (sqSum + 0.5 * gradSum).toFloat()
+        }
+
+        val zeroScore = scoreAngle(0f)
+        var bestDeg = 0f
+        var bestScore = zeroScore
+
+        var deg = -28f
+        while (deg <= 28.01f) {
+            val s = scoreAngle(deg)
+            if (s > bestScore) {
+                bestScore = s
+                bestDeg = deg
+            }
+            deg += 2.0f
+        }
+
+        val fineStart = (bestDeg - 2.0f).coerceAtLeast(-28f)
+        val fineEnd = (bestDeg + 2.0f).coerceAtMost(28f)
+        var fineDeg = fineStart
+        while (fineDeg <= fineEnd + 0.01f) {
+            val s = scoreAngle(fineDeg)
+            if (s > bestScore) {
+                bestScore = s
+                bestDeg = fineDeg
+            }
+            fineDeg += 0.5f
+        }
+
+        return SkewEstimate(bestDeg, bestScore, zeroScore)
+    }
+
+    private fun rotateCropForDeskew(
+        crop: BufferedImage,
+        angleDeg: Float,
+        bgColorHex: String,
+        isDarkBg: Boolean,
+    ): BufferedImage {
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cosA = abs(cos(rad))
+        val sinA = abs(sin(rad))
+        val rotW = ceil(crop.width * cosA + crop.height * sinA).toInt().coerceAtLeast(crop.width)
+        val rotH = ceil(crop.width * sinA + crop.height * cosA).toInt().coerceAtLeast(crop.height)
+        val bgColor = runCatching { Color.decode(bgColorHex) }.getOrElse { if (isDarkBg) Color.BLACK else Color.WHITE }
+
+        val rotImg = BufferedImage(rotW, rotH, BufferedImage.TYPE_INT_RGB)
+        val g = rotImg.createGraphics()
+        try {
+            g.color = bgColor
+            g.fillRect(0, 0, rotW, rotH)
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+            g.translate(rotW / 2.0, rotH / 2.0)
+            g.rotate(-rad)
+            g.drawImage(crop, -crop.width / 2, -crop.height / 2, null)
+        } finally {
+            g.dispose()
+        }
+        return rotImg
+    }
+
+    /**
+     * Splits a speech bubble crop into horizontal text-line strips using row ink-density projection
+     * and computes each line's tight normalized bounding box relative to the full page.
+     */
+    internal fun sliceHorizontalTextLines(
+        crop: BufferedImage,
+        cropOriginX: Int,
+        cropOriginY: Int,
+        pageWidth: Int,
+        pageHeight: Int,
+        isDarkBg: Boolean = false,
+    ): List<LineSlice> =
+        sliceCropIntoLocalLines(
+            crop = crop,
+            pageCenterX = cropOriginX + crop.width * 0.5f,
+            pageCenterY = cropOriginY + crop.height * 0.5f,
+            pageWidth = pageWidth,
+            pageHeight = pageHeight,
+            isDarkBg = isDarkBg,
+        )
+
+    private fun sliceCropIntoLocalLines(
+        crop: BufferedImage,
+        pageCenterX: Float,
+        pageCenterY: Float,
+        pageWidth: Int,
+        pageHeight: Int,
+        isDarkBg: Boolean = false,
+    ): List<LineSlice> {
+        val w = crop.width
+        val h = crop.height
+        val invW = 1f / pageWidth.coerceAtLeast(1)
+        val invH = 1f / pageHeight.coerceAtLeast(1)
+        val halfW = w * 0.5f
+        val halfH = h * 0.5f
+
+        fun makeSlice(
+            subImg: BufferedImage,
+            sX: Int,
+            sY: Int,
+            sW: Int,
+            sH: Int,
+        ): LineSlice {
+            val localX = sX - halfW
+            val localY = sY - halfH
+            return LineSlice(
+                image = subImg,
+                x = (pageCenterX + localX) * invW,
+                y = (pageCenterY + localY) * invH,
+                width = sW * invW,
+                height = sH * invH,
+                localX = localX,
+                localY = localY,
+                localW = sW.toFloat(),
+                localH = sH.toFloat(),
+            )
+        }
+
+        if (h <= 26 || w <= 16) {
+            return listOf(makeSlice(crop, 0, 0, w, h))
+        }
+
+        val cropPixels = IntArray(w * h)
+        crop.getRGB(0, 0, w, h, cropPixels, 0, w)
+
+        fun sliceRegion(
+            regX: Int,
+            regY: Int,
+            regW: Int,
+            regH: Int,
+            lumThreshold: Int,
+        ): List<LineSlice> {
+            val rowInkCounts = IntArray(regH)
+            val rowMinX = IntArray(regH) { regW }
+            val rowMaxX = IntArray(regH) { -1 }
+
+            for (ry in 0 until regH) {
+                var ink = 0
+                var minX = regW
+                var maxX = -1
+                val rowOff = (regY + ry) * w + regX
+                for (rx in 0 until regW) {
+                    val rgb = cropPixels[rowOff + rx]
+                    val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                    val isInk = if (isDarkBg) lum > lumThreshold else lum < lumThreshold
+                    if (isInk) {
+                        ink++
+                        if (rx < minX) minX = rx
+                        if (rx > maxX) maxX = rx
+                    }
+                }
+                rowInkCounts[ry] = ink
+                rowMinX[ry] = minX
+                rowMaxX[ry] = maxX
+            }
+
+            val rowThreshold = max(2, (regW * 0.015f).roundToInt())
+            val rawRanges = ArrayList<IntRange>()
+            var inLine = false
+            var startY = 0
+
+            for (ry in 0 until regH) {
+                val hasInk = rowInkCounts[ry] >= rowThreshold
+                if (hasInk && !inLine) {
+                    inLine = true
+                    startY = ry
+                } else if (!hasInk && inLine) {
+                    inLine = false
+                    if (ry - startY >= 6) {
+                        rawRanges.add(startY until ry)
                     }
                 }
             }
-        }
-        return result
-    }
-
-    private fun extractBubbleCrop(item: CollageBubbleItem): BufferedImage {
-        if (item.customCrop != null) return item.customCrop
-        val img = item.pageImage
-        val b = item.bubble
-        val x1 = (b.x * img.width).roundToInt().coerceIn(0, img.width - 1)
-        val y1 = (b.y * img.height).roundToInt().coerceIn(0, img.height - 1)
-        val x2 = ((b.x + b.width) * img.width).roundToInt().coerceIn(x1 + 1, img.width)
-        val y2 = ((b.y + b.height) * img.height).roundToInt().coerceIn(y1 + 1, img.height)
-        return img.getSubimage(x1, y1, x2 - x1, y2 - y1)
-    }
-
-    /**
-     * Splits a multi-line speech bubble crop into horizontal text-line strips using row ink-density projection.
-     */
-    private fun sliceHorizontalTextLines(crop: BufferedImage): List<BufferedImage> {
-        val w = crop.width
-        val h = crop.height
-        if (h <= 48 || w <= 16) return listOf(crop)
-
-        val rowDarkCounts = IntArray(h)
-        for (y in 0 until h) {
-            var dark = 0
-            for (x in 0 until w) {
-                val rgb = crop.getRGB(x, y)
-                val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
-                if (lum < 145) dark++
+            if (inLine && regH - startY >= 6) {
+                rawRanges.add(startY until regH)
             }
-            rowDarkCounts[y] = dark
+
+            // Merge 1px gaps or tiny accent/punctuation fragments without gluing tightly spaced full text lines
+            val mergedRanges = ArrayList<IntRange>()
+            for (range in rawRanges) {
+                val prev = mergedRanges.lastOrNull()
+                val gap = if (prev != null) range.first - prev.last else Int.MAX_VALUE
+                val hasTinyFragment =
+                    prev != null && ((prev.last - prev.first) < 8 || (range.last - range.first) < 8)
+                if (prev != null && (gap <= 2 || (gap <= 3 && hasTinyFragment))) {
+                    mergedRanges[mergedRanges.lastIndex] = prev.first..range.last
+                } else {
+                    mergedRanges.add(range)
+                }
+            }
+
+            val out = ArrayList<LineSlice>(mergedRanges.size)
+            for (range in mergedRanges) {
+                val sY = max(0, regY + range.first - 3)
+                val eY = min(h, regY + range.last + 4)
+                if (eY - sY < 10) continue
+                var minX = regW
+                var maxX = -1
+                for (ry in range.first..range.last.coerceAtMost(regH - 1)) {
+                    if (rowMinX[ry] < minX) minX = rowMinX[ry]
+                    if (rowMaxX[ry] > maxX) maxX = rowMaxX[ry]
+                }
+                val sX = if (maxX > minX) max(0, regX + minX - 5) else regX
+                val eX = if (maxX > minX) min(w, regX + maxX + 6) else regX + regW
+                if (eX - sX < 8) continue
+                out.add(makeSlice(crop.getSubimage(sX, sY, eX - sX, eY - sY), sX, sY, eX - sX, eY - sY))
+            }
+            return out
         }
 
-        val threshold = max(2, (w * 0.025f).roundToInt())
-        val strips = ArrayList<BufferedImage>()
-        var inLine = false
-        var startY = 0
-        for (y in 0 until h) {
-            val hasInk = rowDarkCounts[y] >= threshold
-            if (hasInk && !inLine) {
-                inLine = true
-                startY = max(0, y - 2)
-            } else if (!hasInk && inLine) {
-                inLine = false
-                val endY = min(h, y + 2)
-                if (endY - startY >= 10) {
-                    strips.add(crop.getSubimage(0, startY, w, endY - startY))
+        val defaultThr = if (isDarkBg) 130 else 145
+        val initialSlices = sliceRegion(0, 0, w, h, defaultThr)
+        if (initialSlices.isEmpty()) {
+            return listOf(makeSlice(crop, 0, 0, w, h))
+        }
+
+        // Motion-blurred / glowing shout text: gray vertical blur smears across inter-line gaps at lum<145.
+        // If any slice is suspiciously tall (looks like multiple merged lines), re-slice ONLY that block
+        // using stricter core-ink thresholds so clean black letters split without affecting normal gray text.
+        val stricterThresholds = if (isDarkBg) intArrayOf(175, 205) else intArrayOf(95, 65)
+        val refined = ArrayList<LineSlice>(initialSlices.size)
+        for (slice in initialSlices) {
+            val looksMerged = slice.localH >= 48f && (slice.localW / slice.localH) < 6.0f
+            if (!looksMerged) {
+                refined.add(slice)
+                continue
+            }
+            val regX = (slice.localX + halfW).roundToInt().coerceIn(0, w - 1)
+            val regY = (slice.localY + halfH).roundToInt().coerceIn(0, h - 1)
+            val regW = slice.localW.roundToInt().coerceIn(1, w - regX)
+            val regH = slice.localH.roundToInt().coerceIn(1, h - regY)
+            var splitResult: List<LineSlice>? = null
+            for (thr in stricterThresholds) {
+                val sub = sliceRegion(regX, regY, regW, regH, thr)
+                if (sub.size >= 2) {
+                    val minTop = sub.minOf { it.localY }
+                    val maxBot = sub.maxOf { it.localY + it.localH }
+                    if ((maxBot - minTop) >= slice.localH * 0.55f) {
+                        splitResult = sub
+                        break
+                    }
+                }
+            }
+            if (splitResult != null) {
+                // Clean faint gray motion-blur streaks ONLY on blur-split slices so PP-OCR reads crisp letters
+                for (subSlice in splitResult) {
+                    refined.add(subSlice.copy(image = cleanMotionBlurHalo(subSlice.image, isDarkBg)))
+                }
+            } else {
+                refined.add(slice)
+            }
+        }
+        return refined
+    }
+
+    private fun cleanMotionBlurHalo(
+        src: BufferedImage,
+        isDarkBg: Boolean,
+    ): BufferedImage {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getRGB(0, 0, w, h, px, 0, w)
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        for (i in px.indices) {
+            val rgb = px[i]
+            val r = (rgb shr 16) and 0xFF
+            val g = (rgb shr 8) and 0xFF
+            val b = rgb and 0xFF
+            val lum = (r * 3 + g * 6 + b) / 10
+            if (!isDarkBg) {
+                if (lum >= 120) {
+                    px[i] = 0xFFFFFF
+                } else if (lum > 85) {
+                    val t = (lum - 85) / 35f
+                    val nr = (r + (255 - r) * t).roundToInt().coerceIn(0, 255)
+                    val ng = (g + (255 - g) * t).roundToInt().coerceIn(0, 255)
+                    val nb = (b + (255 - b) * t).roundToInt().coerceIn(0, 255)
+                    px[i] = (nr shl 16) or (ng shl 8) or nb
+                }
+            } else {
+                if (lum <= 135) {
+                    px[i] = 0x000000
+                } else if (lum < 170) {
+                    val t = (170 - lum) / 35f
+                    val nr = (r * (1f - t)).roundToInt().coerceIn(0, 255)
+                    val ng = (g * (1f - t)).roundToInt().coerceIn(0, 255)
+                    val nb = (b * (1f - t)).roundToInt().coerceIn(0, 255)
+                    px[i] = (nr shl 16) or (ng shl 8) or nb
                 }
             }
         }
-        if (inLine && h - startY >= 10) {
-            strips.add(crop.getSubimage(0, startY, w, h - startY))
-        }
-        return if (strips.isEmpty()) listOf(crop) else strips
+        out.setRGB(0, 0, w, h, px, 0, w)
+        return out
     }
 
-    private fun recognizeSingleLinePpOcr(
+    private fun recognizeLineBatch(
+        env: ai.onnxruntime.OrtEnvironment,
+        sess: OrtSession,
+        dict: List<String>,
+        lineImgs: List<BufferedImage>,
+    ): List<String> {
+        if (lineImgs.isEmpty()) return emptyList()
+        if (lineImgs.size == 1) return listOf(recognizeSingleLine(env, sess, dict, lineImgs.first()))
+
+        val targetH = 48
+        val widths =
+            lineImgs.map { img ->
+                val aspect = img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
+                (targetH * aspect).roundToInt().coerceIn(32, 640)
+            }
+        val batchW = widths.max().coerceIn(32, 640)
+        val batchN = lineImgs.size
+        val plane = batchW * targetH
+        val stride = 3 * plane
+        val inputData = FloatArray(batchN * stride)
+
+        val pixels = IntArray(plane)
+        for (b in 0 until batchN) {
+            val targetW = widths[b]
+            val canvas = BufferedImage(batchW, targetH, BufferedImage.TYPE_INT_RGB)
+            val g = canvas.createGraphics()
+            try {
+                g.color = Color.WHITE
+                g.fillRect(0, 0, batchW, targetH)
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+                g.drawImage(lineImgs[b], 0, 0, targetW, targetH, null)
+            } finally {
+                g.dispose()
+            }
+            canvas.getRGB(0, 0, batchW, targetH, pixels, 0, batchW)
+            val baseOff = b * stride
+            for (i in 0 until plane) {
+                val rgb = pixels[i]
+                inputData[baseOff + i] = (((rgb shr 16) and 0xFF) / 127.5f) - 1.0f
+                inputData[baseOff + plane + i] = (((rgb shr 8) and 0xFF) / 127.5f) - 1.0f
+                inputData[baseOff + 2 * plane + i] = ((rgb and 0xFF) / 127.5f) - 1.0f
+            }
+        }
+
+        val inputName = sess.inputNames.first()
+        val shape = longArrayOf(batchN.toLong(), 3, targetH.toLong(), batchW.toLong())
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), shape).use { tensor ->
+            sess.run(mapOf(inputName to tensor)).use { results ->
+                val outTensor = results[0] as? OnnxTensor ?: return List(batchN) { "" }
+                val outShape = outTensor.info.shape
+                if (outShape.size != 3 || outShape[0].toInt() != batchN) {
+                    throw IllegalStateException("Unexpected batch output shape")
+                }
+                val timeSteps = outShape[1].toInt()
+                val vocabSize = outShape[2].toInt()
+                val fb = outTensor.floatBuffer
+                val flat = FloatArray(fb.remaining())
+                fb.get(flat)
+                val itemSize = timeSteps * vocabSize
+                return List(batchN) { b ->
+                    val slice = flat.copyOfRange(b * itemSize, (b + 1) * itemSize)
+                    ctcGreedyDecode(slice, timeSteps, vocabSize, dict)
+                }
+            }
+        }
+    }
+
+    private fun recognizeSingleLine(
         env: ai.onnxruntime.OrtEnvironment,
         sess: OrtSession,
         dict: List<String>,

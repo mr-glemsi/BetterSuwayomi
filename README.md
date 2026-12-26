@@ -9,14 +9,14 @@
 
 ## Features Added in BetterSuwayomi
 
-### Local AI Upscaling, Colorization & Live Translation
+### Local AI Upscaling, Colorization & Selectable Text Layer
 
-- **Live Manga & Webtoon Translation** — Translate speech bubbles directly inside the reader with multi-provider routing and fallback, downloadable local bubble detection and OCR models, per-series glossaries, inline bubble editing, webtoon seam stitching, and instant translation caching.
+- **Selectable OCR Text Layer** — Detect speech bubbles locally on your GPU and place a precision selectable text layer directly over manga and webtoon pages so you can highlight, copy, or translate dialogue with built-in browser translation tools, with transparent and solid visible text modes and downloadable language packs.
 - **AI Upscaling (2x)** — Sharpen low-resolution manga and webtoons locally on your GPU with on-demand models (IllustrationJaNai V3, Waifu2x, and AnimeSharp V3), fast batch processing, and full tall-strip support.
 - **Halo-Free Adaptive Sharpness** — Instant GPU edge sharpening (`Low`, `Medium`, `High`) for crisp line art even at 100% zoom, standalone or layered on top of AI Upscale.
 - **Server-Side AI Manga Colorization** — Colorize black-and-white manga locally on your GPU with 4 on-demand models (including cover-referenced character color consistency) that automatically skip already-colored pages and work identically in every browser.
-- **AI Hub & Hardware Profiler** — Dedicated tabbed **Settings → AI** page for Upscaling, Colorization, and Live Translation with GPU/VRAM checks, model benchmarks, reader visibility toggles, lookahead buffers, and GPU overload protection.
-- **Live Reader AI Indicators** — Separate bottom-left progress bars for upscaling, colorization, and translation, plus clean 2px status lines above the reader progress bar showing which pages are ready or processing.
+- **AI Hub & Hardware Profiler** — Dedicated tabbed **Settings → AI** page for Upscaling, Colorization, and Text Layer (OCR) with GPU/VRAM checks, model benchmarks, reader visibility toggles, lookahead buffers, and GPU overload protection.
+- **Live Reader AI Indicators** — Separate bottom-left progress bars for upscaling, colorization, and text recognition, plus clean 2px status lines above the reader progress bar showing which pages are ready or processing.
 
 <br>
 
@@ -58,9 +58,9 @@ Grab the latest builds from **[BetterSuwayomi Releases](https://github.com/mr-gl
 
 | Package | Description |
 | --- | --- |
-| **`BetterSuwayomi-v1.1.1-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
-| **`BetterSuwayomi-v1.1.1-win-x64.zip`** | Windows portable archive (requires Java 21+). |
-| **`BetterSuwayomi-Server-v1.1.1.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.1.1.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
+| **`BetterSuwayomi-v1.1.2-win-x64.msi`** | Windows installer (includes JRE, Electron, and WebUI). |
+| **`BetterSuwayomi-v1.1.2-win-x64.zip`** | Windows portable archive (requires Java 21+). |
+| **`BetterSuwayomi-Server-v1.1.2.jar`** | Standalone server JAR — pair with `BetterSuwayomi-WebUI-v1.1.2.zip` from [BetterSuwayomi WebUI Releases](https://github.com/mr-glemsi/BetterSuwayomi-WebUI/releases/latest) (`server.webUIFlavor = CUSTOM`). |
 
 ---
 
