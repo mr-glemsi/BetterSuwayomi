@@ -21,7 +21,9 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.minutes
 
 object ImageResponse {
-    private fun pathToInputStream(path: String): InputStream = FileInputStream(path).buffered()
+    private const val STREAM_BUFFER_SIZE = 64 * 1024
+
+    private fun pathToInputStream(path: String): InputStream = FileInputStream(path).buffered(STREAM_BUFFER_SIZE)
 
     private val knownExtensions = ImageUtil.ImageType.entries.map { it.extension } + listOf("jpeg", "tmp")
 
@@ -97,8 +99,6 @@ object ImageResponse {
         staleBefore: Long = 0,
         fetcher: suspend () -> Response,
     ): Pair<InputStream, String> {
-        File(saveDir).mkdirs()
-
         val cachedFile = findFileNameStartingWith(saveDir, fileName)
         val filePath = "$saveDir/$fileName"
 
@@ -127,6 +127,7 @@ object ImageResponse {
         fileName: String,
         fetcher: suspend () -> Response,
     ): Pair<InputStream, String> {
+        File(saveDir).mkdirs()
         val filePath = "$saveDir/$fileName"
         val response = fetcher()
 
@@ -198,7 +199,11 @@ object ImageResponse {
         val mimeType = mimeType?.takeIf { it.startsWith("image/") }?.lowercase()
         val tmpSavePath = "$filePath.tmp"
         val tmpSaveFile = File(tmpSavePath)
-        image.use { input -> tmpSaveFile.outputStream().use { output -> input.copyTo(output) } }
+        image.use { input ->
+            tmpSaveFile.outputStream().buffered(STREAM_BUFFER_SIZE).use { output ->
+                input.copyTo(output, STREAM_BUFFER_SIZE)
+            }
+        }
 
         // find image type
         val imageType =

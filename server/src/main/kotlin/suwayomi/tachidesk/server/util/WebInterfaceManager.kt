@@ -177,6 +177,22 @@ object WebInterfaceManager {
             return
         }
 
+        val originalDir = File(applicationDirs.webUIRoot)
+        val hasLocalIndex = File(originalDir, "index.html").isFile
+        if (serverConfig.webUIFlavor.value == WebUIFlavor.CUSTOM && !ServerSubpath.isDefined() && hasLocalIndex) {
+            val canonicalRoot = originalDir.canonicalPath
+            config.staticFiles.add { staticFiles ->
+                staticFiles.directory = canonicalRoot
+                staticFiles.location = Location.EXTERNAL
+                staticFiles.aliasCheck = AliasCheck { _, _ -> true }
+            }
+            config.spaRoot.addFile(ServerSubpath.asRootPath(), "$canonicalRoot/index.html", Location.EXTERNAL)
+            spaRootRegistered = true
+            isSetupComplete.value = true
+            logger.info { "Serving SPA files directly for CUSTOM from $canonicalRoot" }
+            return
+        }
+
         File(applicationDirs.webUIServe).mkdirs()
 
         config.staticFiles.add { staticFiles ->
@@ -200,7 +216,6 @@ object WebInterfaceManager {
 
         // Register SPA synchronously before Javalin binds the port whenever local WebUI files exist,
         // preventing "Endpoint GET / not found" on startup.
-        val hasLocalIndex = File(applicationDirs.webUIRoot, "index.html").isFile
         if (serverConfig.webUIFlavor.value == WebUIFlavor.CUSTOM) {
             if (hasLocalIndex) {
                 serveWebUI()

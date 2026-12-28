@@ -333,4 +333,18 @@ class StorageAndHealthTest {
             stopKoin()
         }
     }
+
+    @Test
+    fun `readImageDimensionsFromHeader parses JPEG and PNG dimensions without ImageIO`(
+        @TempDir tempDir: Path,
+    ) {
+        val img = BufferedImage(720, 1280, BufferedImage.TYPE_INT_RGB)
+        val jpgFile = tempDir.resolve("sample.jpg").toFile()
+        val pngFile = tempDir.resolve("sample.png").toFile()
+        javax.imageio.ImageIO.write(img, "jpg", jpgFile)
+        javax.imageio.ImageIO.write(img, "png", pngFile)
+
+        assertEquals(720 to 1280, AiUpscaleService.readImageDimensionsFromHeader(jpgFile))
+        assertEquals(720 to 1280, AiUpscaleService.readImageDimensionsFromHeader(pngFile))
+    }
 }

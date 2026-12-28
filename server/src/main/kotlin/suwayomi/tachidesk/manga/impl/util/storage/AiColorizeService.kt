@@ -32,6 +32,7 @@ import uy.kohesive.injekt.api.get
 import java.awt.Color
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.awt.image.DataBufferInt
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -49,11 +50,11 @@ import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
 import kotlin.math.cbrt
 import kotlin.math.ceil
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class AiColorizeStrength(
     val apiValue: String,
@@ -85,6 +86,39 @@ object AiColorizeService {
     private const val MAX_COLORIZE_RAM_CACHE_BYTES = 128L * 1024L * 1024L
     private const val MAX_COLORUNET_GRAY_LONG_SIDE = 2200
     private const val COLORIZE_OVERLOAD_MS = 18_000L
+
+    // Precomputed color-space LUTs eliminate millions of Math.pow / cbrt calls per page in DDColor.
+    private val GRAY_TO_LAB_L_LUT =
+        FloatArray(256) { gInt ->
+            val g = gInt / 255.0
+            val lin = if (g > 0.04045) ((g + 0.055) / 1.055).pow(2.4) else g / 12.92
+            val d = 6.0 / 29.0
+            val f = if (lin > d * d * d) cbrt(lin) else (lin / (3.0 * d * d) + 4.0 / 29.0)
+            (116.0 * f - 16.0).toFloat()
+        }
+
+    private const val LINEAR_LUT_MAX = 4095
+    private val LINEAR_TO_SRGB_LUT =
+        IntArray(LINEAR_LUT_MAX + 1) { idx ->
+            val c = idx.toDouble() / LINEAR_LUT_MAX
+            val s = if (c > 0.0031308) 1.055 * c.pow(1.0 / 2.4) - 0.055 else 12.92 * c
+            (s * 255.0).roundToInt().coerceIn(0, 255)
+        }
+
+    private fun rgbPixelsOf(img: BufferedImage): IntArray {
+        if (img.type == BufferedImage.TYPE_INT_RGB) {
+            val raster = img.raster
+            val buf = raster.dataBuffer
+            if (buf is DataBufferInt &&
+                raster.sampleModelTranslateX == 0 &&
+                raster.sampleModelTranslateY == 0 &&
+                buf.data.size == img.width * img.height
+            ) {
+                return buf.data
+            }
+        }
+        return img.getRGB(0, 0, img.width, img.height, null, 0, img.width)
+    }
 
     private val sessionMutex = Mutex()
     private val inferenceSemaphore get() = OnnxRuntimeHost.inferenceSemaphore
@@ -322,7 +356,7 @@ object AiColorizeService {
 
     internal fun isImageAlreadyColored(img: BufferedImage): Boolean {
         val sample = resizeRgb(img, 96, 96)
-        val pixels = sample.getRGB(0, 0, 96, 96, null, 0, 96)
+        val pixels = rgbPixelsOf(sample)
         var colored = 0
         for (rgb in pixels) {
             val r = (rgb shr 16) and 0xFF
@@ -340,46 +374,36 @@ object AiColorizeService {
     }
 
     private fun encodeOutputImage(image: BufferedImage): Pair<ByteArray, String> {
-        val webpWriters = ImageIO.getImageWritersByMIMEType("image/webp")
-        if (webpWriters.hasNext()) {
-            val writer = webpWriters.next()
+        // Fast high-quality JPEG (q=0.90) avoids slow single-threaded CPU WebP encoding (~15x faster)
+        // and supports arbitrarily tall webtoon strips beyond WebP's 16,383px limit.
+        val jpgWriters = ImageIO.getImageWritersByFormatName("jpg")
+        if (jpgWriters.hasNext()) {
+            val writer = jpgWriters.next()
             try {
-                val baos = ByteArrayOutputStream(128 * 1024)
+                val baos = ByteArrayOutputStream(192 * 1024)
                 ImageIO.createImageOutputStream(baos).use { ios ->
                     writer.output = ios
                     val param = writer.defaultWriteParam
                     if (param.canWriteCompressed()) {
                         param.compressionMode = ImageWriteParam.MODE_EXPLICIT
-                        param.compressionTypes?.firstOrNull { it.equals("Lossy", ignoreCase = true) }?.let {
-                            param.compressionType = it
-                        }
-                        param.compressionQuality = 0.86f
+                        param.compressionQuality = 0.90f
                     }
                     writer.write(null, IIOImage(image, null, null), param)
                 }
-                return baos.toByteArray() to "image/webp"
-            } catch (e: Exception) {
-                logger.debug(e) { "WebP encode fallback to JPEG" }
+                return baos.toByteArray() to "image/jpeg"
             } finally {
                 writer.dispose()
             }
         }
-        val baos = ByteArrayOutputStream(128 * 1024)
+        val baos = ByteArrayOutputStream(192 * 1024)
         ImageIO.write(image, "jpg", baos)
         return baos.toByteArray() to "image/jpeg"
     }
 
-    private fun srgbToLabL(g: Float): Float {
-        val lin = if (g > 0.04045f) ((g + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat() else g / 12.92f
-        val d = 6.0 / 29.0
-        val f = if (lin > d * d * d) cbrt(lin.toDouble()).toFloat() else (lin / (3.0 * d * d) + 4.0 / 29.0).toFloat()
-        return 116f * f - 16f
-    }
-
-    private fun linearToSrgb(v: Double): Int {
-        val c = v.coerceIn(0.0, 1.0)
-        val s = if (c > 0.0031308) 1.055 * c.pow(1.0 / 2.4) - 0.055 else 12.92 * c
-        return (s * 255.0).roundToInt().coerceIn(0, 255)
+    private fun linearToSrgbFast(v: Double): Int {
+        if (v <= 0.0) return 0
+        if (v >= 1.0) return 255
+        return LINEAR_TO_SRGB_LUT[(v * LINEAR_LUT_MAX + 0.5).toInt()]
     }
 
     private fun labToSrgbInt(
@@ -399,9 +423,9 @@ object AiColorizeService {
         val gl = -0.969266 * x + 1.8760108 * y + 0.041556 * z
         val bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
 
-        val r = linearToSrgb(rl)
-        val g = linearToSrgb(gl)
-        val b = linearToSrgb(bl)
+        val r = linearToSrgbFast(rl)
+        val g = linearToSrgbFast(gl)
+        val b = linearToSrgbFast(bl)
         return (r shl 16) or (g shl 8) or b
     }
 
@@ -466,10 +490,11 @@ object AiColorizeService {
         val fullH = origRgb.height
         val upColor = if (colorImg.width == fullW && colorImg.height == fullH) colorImg else resizeRgb(colorImg, fullW, fullH)
         val upLow = if (lowGrayImg.width == fullW && lowGrayImg.height == fullH) lowGrayImg else resizeRgb(lowGrayImg, fullW, fullH)
-        val origPixels = origRgb.getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val colorPixels = upColor.getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val lowPixels = upLow.getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val outPixels = IntArray(origPixels.size)
+        val origPixels = rgbPixelsOf(origRgb)
+        val colorPixels = rgbPixelsOf(upColor)
+        val lowPixels = rgbPixelsOf(upLow)
+        val out = BufferedImage(fullW, fullH, BufferedImage.TYPE_INT_RGB)
+        val outPixels = (out.raster.dataBuffer as DataBufferInt).data
         val blend = strength.blend
         val satBoost = strength.chromaBoost
 
@@ -499,8 +524,6 @@ object AiColorizeService {
             val b = ((origL + (cb - origL) * blend) * 255f).roundToInt().coerceIn(0, 255)
             outPixels[i] = (r shl 16) or (g shl 8) or b
         }
-        val out = BufferedImage(fullW, fullH, BufferedImage.TYPE_INT_RGB)
-        out.setRGB(0, 0, fullW, fullH, outPixels, 0, fullW)
         return out
     }
 
@@ -524,8 +547,8 @@ object AiColorizeService {
         val workImg = if (workW == origRgb.width && workH == origRgb.height) origRgb else resizeRgb(origRgb, workW, workH)
         val smallImg = resizeRgb(origRgb, smallW, smallH)
 
-        val workPixels = workImg.getRGB(0, 0, workW, workH, null, 0, workW)
-        val smallPixels = smallImg.getRGB(0, 0, smallW, smallH, null, 0, smallW)
+        val workPixels = rgbPixelsOf(workImg)
+        val smallPixels = rgbPixelsOf(smallImg)
 
         val workCount = workW * workH
         val grayArr = FloatArray(workCount)
@@ -557,7 +580,8 @@ object AiColorizeService {
                 }
             }
 
-        val outPixels = IntArray(workCount)
+        val workOut = BufferedImage(workW, workH, BufferedImage.TYPE_INT_RGB)
+        val outPixels = (workOut.raster.dataBuffer as DataBufferInt).data
         val blend = strength.blend
         val satBoost = strength.chromaBoost
         for (i in 0 until workCount) {
@@ -579,8 +603,6 @@ object AiColorizeService {
                 ((fg * 255f).roundToInt().coerceIn(0, 255) shl 8) or
                 (fb * 255f).roundToInt().coerceIn(0, 255)
         }
-        val workOut = BufferedImage(workW, workH, BufferedImage.TYPE_INT_RGB)
-        workOut.setRGB(0, 0, workW, workH, outPixels, 0, workW)
         return if (needsHiResMerge) mergeColorOntoFullRes(origRgb, workOut, workImg, strength) else workOut
     }
 
@@ -614,9 +636,11 @@ object AiColorizeService {
 
         val fullW = origRgb.width
         val fullH = origRgb.height
-        val origPixels = origRgb.getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val outPixels = IntArray(origPixels.size)
+        val origPixels = rgbPixelsOf(origRgb)
+        val out = BufferedImage(fullW, fullH, BufferedImage.TYPE_INT_RGB)
+        val outPixels = (out.raster.dataBuffer as DataBufferInt).data
         val blend = strength.blend * strength.chromaBoost
+        val labLut = GRAY_TO_LAB_L_LUT
 
         val scaleX = (side - 1).toFloat() / max(1, fullW - 1)
         val scaleY = (side - 1).toFloat() / max(1, fullH - 1)
@@ -632,11 +656,10 @@ object AiColorizeService {
             for (x in 0 until fullW) {
                 val idx = y * fullW + x
                 val op = origPixels[idx]
-                val g = (0.299f * ((op shr 16) and 0xFF) + 0.587f * ((op shr 8) and 0xFF) + 0.114f * (op and 0xFF)) / 255f
-                val lVal = srgbToLabL(g)
+                val gInt = ((((op ushr 16) and 0xFF) * 77 + ((op ushr 8) and 0xFF) * 150 + (op and 0xFF) * 29) ushr 8).coerceIn(0, 255)
+                val lVal = labLut[gInt]
                 if (lVal < 8f) {
-                    val v = (g * 255f).roundToInt().coerceIn(0, 255)
-                    outPixels[idx] = (v shl 16) or (v shl 8) or v
+                    outPixels[idx] = (gInt shl 16) or (gInt shl 8) or gInt
                     continue
                 }
                 val sx = x * scaleX
@@ -657,7 +680,7 @@ object AiColorizeService {
                 val b1 = abData[plane + i01] * (1f - fx) + abData[plane + i11] * fx
                 var bVal = (b0 * (1f - fy) + b1 * fy) * blend
 
-                val chroma = hypot(aVal.toDouble(), bVal.toDouble()).toFloat()
+                val chroma = sqrt(aVal * aVal + bVal * bVal)
                 if (chroma < 4f) {
                     val s = chroma / 4f
                     aVal *= s
@@ -675,8 +698,6 @@ object AiColorizeService {
                 outPixels[idx] = labToSrgbInt(lVal, aVal, bVal)
             }
         }
-        val out = BufferedImage(fullW, fullH, BufferedImage.TYPE_INT_RGB)
-        out.setRGB(0, 0, fullW, fullH, outPixels, 0, fullW)
         return out
     }
 
@@ -761,10 +782,11 @@ object AiColorizeService {
 
         val fullW = origRgb.width
         val fullH = origRgb.height
-        val upPred = resizeRgb(predImg, fullW, fullH).getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val upLow = resizeRgb(lowGrayImg, fullW, fullH).getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val origPixels = origRgb.getRGB(0, 0, fullW, fullH, null, 0, fullW)
-        val outPixels = IntArray(origPixels.size)
+        val upPred = rgbPixelsOf(resizeRgb(predImg, fullW, fullH))
+        val upLow = rgbPixelsOf(resizeRgb(lowGrayImg, fullW, fullH))
+        val origPixels = rgbPixelsOf(origRgb)
+        val out = BufferedImage(fullW, fullH, BufferedImage.TYPE_INT_RGB)
+        val outPixels = (out.raster.dataBuffer as DataBufferInt).data
         val blend = strength.blend
 
         for (i in origPixels.indices) {
@@ -787,8 +809,6 @@ object AiColorizeService {
             val b = ((gray + (pb - gray) * blend) * 255f).roundToInt().coerceIn(0, 255)
             outPixels[i] = (r shl 16) or (g shl 8) or b
         }
-        val out = BufferedImage(fullW, fullH, BufferedImage.TYPE_INT_RGB)
-        out.setRGB(0, 0, fullW, fullH, outPixels, 0, fullW)
         return out
     }
 
@@ -901,42 +921,45 @@ object AiColorizeService {
                         return@withContext null
                     }
 
-                    inferenceSemaphore.withPermit {
-                        if (cancelGeneration.get() != expectedGen) {
-                            return@withPermit null
-                        }
-                        getRamCached(jobKey)?.let { hit ->
-                            return@withPermit hit
-                        }
-
-                        val (env, session) = ensureModelLoaded(resolvedModelId)
-                        if (cancelGeneration.get() != expectedGen) {
-                            return@withPermit null
-                        }
-
-                        val startNs = System.nanoTime()
-                        val colorizedImg =
-                            when (resolvedModelId) {
-                                AiUpscaleService.MODEL_COLORUNET_MANGA_61M ->
-                                    runColorUNet(env, session, origRgb, mangaId, strength)
-                                AiUpscaleService.MODEL_DDCOLOR_TINY ->
-                                    runDDColor(env, session, origRgb, strength)
-                                else ->
-                                    runMangaColorV2(env, session, resolvedModelId, origRgb, strength)
+                    val colorizedImg =
+                        inferenceSemaphore.withPermit {
+                            if (cancelGeneration.get() != expectedGen) {
+                                return@withPermit null
                             }
-                        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                            getRamCached(jobKey)?.let { hit ->
+                                return@withContext hit
+                            }
 
-                        if (elapsedMs >= COLORIZE_OVERLOAD_MS) {
-                            val specName = AiUpscaleService.findSpec(resolvedModelId)?.name ?: resolvedModelId
-                            logger.warn { "Server AI Colorize overload for $resolvedModelId ($jobKey): ${elapsedMs}ms" }
-                            cancelActiveJobs()
-                            throw AiOverloadException(resolvedModelId, specName, elapsedMs)
-                        }
+                            val (env, session) = ensureModelLoaded(resolvedModelId)
+                            if (cancelGeneration.get() != expectedGen) {
+                                return@withPermit null
+                            }
 
-                        val (encodedBytes, outMime) = encodeOutputImage(colorizedImg)
-                        putRamCached(jobKey, encodedBytes, outMime)
-                        encodedBytes to outMime
-                    }
+                            val startNs = System.nanoTime()
+                            val img =
+                                when (resolvedModelId) {
+                                    AiUpscaleService.MODEL_COLORUNET_MANGA_61M ->
+                                        runColorUNet(env, session, origRgb, mangaId, strength)
+                                    AiUpscaleService.MODEL_DDCOLOR_TINY ->
+                                        runDDColor(env, session, origRgb, strength)
+                                    else ->
+                                        runMangaColorV2(env, session, resolvedModelId, origRgb, strength)
+                                }
+                            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+                            if (elapsedMs >= COLORIZE_OVERLOAD_MS) {
+                                val specName = AiUpscaleService.findSpec(resolvedModelId)?.name ?: resolvedModelId
+                                logger.warn { "Server AI Colorize overload for $resolvedModelId ($jobKey): ${elapsedMs}ms" }
+                                cancelActiveJobs()
+                                throw AiOverloadException(resolvedModelId, specName, elapsedMs)
+                            }
+                            img
+                        } ?: return@withContext null
+
+                    // Encode JPEG outside inferenceSemaphore so GPU can start the next page immediately
+                    val (encodedBytes, outMime) = encodeOutputImage(colorizedImg)
+                    putRamCached(jobKey, encodedBytes, outMime)
+                    encodedBytes to outMime
                 }
 
             deferred.complete(resultPair)

@@ -125,7 +125,12 @@ object SelectableOcrService {
     ): OcrPageResult {
         val (pageStream, _) =
             withContext(Dispatchers.IO) {
-                Page.getPageImage(mangaId = mangaId, chapterId = chapterId, index = pageIndex)
+                Page.getPageImage(
+                    mangaId = mangaId,
+                    chapterId = chapterId,
+                    index = pageIndex,
+                    allowMemoryCacheOnly = true,
+                )
             }
         val imageBytes = withContext(Dispatchers.IO) { pageStream.use { it.readBytes() } }
         val imageHash = sha256Hex(imageBytes)

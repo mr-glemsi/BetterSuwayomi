@@ -1835,45 +1835,156 @@ object AiUpscaleService {
         }
     }
 
-    private fun readImageDimensionsFromHeader(file: File): Pair<Int, Int>? =
-        runCatching {
-            val header = ByteArray(64)
-            val read = file.inputStream().use { it.read(header) }
-            if (read < 24) return@runCatching null
-            if (header[0] == 0x89.toByte() && header[1] == 'P'.code.toByte() && header[2] == 'N'.code.toByte() && header[3] == 'G'.code.toByte()) {
-                val w = ((header[16].toInt() and 0xFF) shl 24) or ((header[17].toInt() and 0xFF) shl 16) or ((header[18].toInt() and 0xFF) shl 8) or (header[19].toInt() and 0xFF)
-                val h = ((header[20].toInt() and 0xFF) shl 24) or ((header[21].toInt() and 0xFF) shl 16) or ((header[22].toInt() and 0xFF) shl 8) or (header[23].toInt() and 0xFF)
-                if (w > 0 && h > 0) return@runCatching w to h
-            }
-            if (read >= 30 &&
-                header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() && header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
-                header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() && header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
-            ) {
-                val tag = String(header, 12, 4, Charsets.US_ASCII)
-                when (tag) {
-                    "VP8X" -> {
-                        val w = 1 + ((header[24].toInt() and 0xFF) or ((header[25].toInt() and 0xFF) shl 8) or ((header[26].toInt() and 0xFF) shl 16))
-                        val h = 1 + ((header[27].toInt() and 0xFF) or ((header[28].toInt() and 0xFF) shl 8) or ((header[29].toInt() and 0xFF) shl 16))
-                        if (w > 0 && h > 0) return@runCatching w to h
+    fun measureMangaCacheSizesBytes(): Map<Int, Long> {
+        val root = upscaleCacheRootDir()
+        if (!root.exists() || !root.isDirectory) return emptyMap()
+        val totals = HashMap<Int, Long>()
+        for (modelDir in root.listFiles().orEmpty()) {
+            if (!modelDir.isDirectory) continue
+            for (modeDir in modelDir.listFiles().orEmpty()) {
+                if (!modeDir.isDirectory) continue
+                for (mangaDir in modeDir.listFiles().orEmpty()) {
+                    if (!mangaDir.isDirectory) continue
+                    val mangaId = mangaDir.name.toIntOrNull() ?: continue
+                    var size = 0L
+                    val stack = ArrayDeque<File>()
+                    stack.add(mangaDir)
+                    while (stack.isNotEmpty()) {
+                        val cur = stack.removeLast()
+                        for (child in cur.listFiles().orEmpty()) {
+                            if (child.isDirectory) stack.add(child) else if (child.isFile) size += child.length()
+                        }
                     }
-                    "VP8 " -> {
-                        val w = ((header[26].toInt() and 0xFF) or ((header[27].toInt() and 0xFF) shl 8)) and 0x3FFF
-                        val h = ((header[28].toInt() and 0xFF) or ((header[29].toInt() and 0xFF) shl 8)) and 0x3FFF
-                        if (w > 0 && h > 0) return@runCatching w to h
-                    }
-                    "VP8L" -> {
-                        val bits =
-                            (header[21].toInt() and 0xFF) or
-                                ((header[22].toInt() and 0xFF) shl 8) or
-                                ((header[23].toInt() and 0xFF) shl 16) or
-                                ((header[24].toInt() and 0xFF) shl 24)
-                        val w = (bits and 0x3FFF) + 1
-                        val h = ((bits ushr 14) and 0x3FFF) + 1
-                        if (w > 0 && h > 0) return@runCatching w to h
+                    if (size > 0L) {
+                        totals[mangaId] = (totals[mangaId] ?: 0L) + size
                     }
                 }
             }
-            null
+        }
+        return totals
+    }
+
+    fun deleteMangaCache(mangaId: Int): StorageManager.CacheCleanupResult {
+        clearRamCache()
+        AiColorizeService.clearRamCache()
+        val root = upscaleCacheRootDir()
+        if (!root.exists() || !root.isDirectory) return StorageManager.CacheCleanupResult(0L, 0, 0)
+        var freedBytes = 0L
+        var deletedFiles = 0
+        var deletedDirs = 0
+        val targetName = mangaId.toString()
+        for (modelDir in root.listFiles().orEmpty()) {
+            if (!modelDir.isDirectory) continue
+            for (modeDir in modelDir.listFiles().orEmpty()) {
+                if (!modeDir.isDirectory) continue
+                val mangaDir = File(modeDir, targetName)
+                if (!mangaDir.exists() || !mangaDir.isDirectory) continue
+                val stack = ArrayDeque<File>()
+                stack.add(mangaDir)
+                while (stack.isNotEmpty()) {
+                    val cur = stack.removeLast()
+                    for (child in cur.listFiles().orEmpty()) {
+                        if (child.isDirectory) stack.add(child) else if (child.isFile) {
+                            freedBytes += child.length()
+                            deletedFiles += 1
+                        }
+                    }
+                }
+                if (mangaDir.deleteRecursively()) {
+                    deletedDirs += 1
+                    if (modeDir.listFiles().isNullOrEmpty()) {
+                        modeDir.delete()
+                    }
+                    if (modelDir.listFiles().isNullOrEmpty()) {
+                        modelDir.delete()
+                    }
+                }
+            }
+        }
+        return StorageManager.CacheCleanupResult(freedBytes, deletedFiles, deletedDirs)
+    }
+
+    internal fun readImageDimensionsFromHeader(file: File): Pair<Int, Int>? =
+        runCatching {
+            file.inputStream().buffered(8192).use { input ->
+                val header = ByteArray(64)
+                val read = input.read(header)
+                if (read < 24) return@runCatching null
+                // PNG
+                if (header[0] == 0x89.toByte() && header[1] == 'P'.code.toByte() && header[2] == 'N'.code.toByte() && header[3] == 'G'.code.toByte()) {
+                    val w = ((header[16].toInt() and 0xFF) shl 24) or ((header[17].toInt() and 0xFF) shl 16) or ((header[18].toInt() and 0xFF) shl 8) or (header[19].toInt() and 0xFF)
+                    val h = ((header[20].toInt() and 0xFF) shl 24) or ((header[21].toInt() and 0xFF) shl 16) or ((header[22].toInt() and 0xFF) shl 8) or (header[23].toInt() and 0xFF)
+                    if (w > 0 && h > 0) return@runCatching w to h
+                }
+                // WebP
+                if (read >= 30 &&
+                    header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() && header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+                    header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() && header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
+                ) {
+                    val tag = String(header, 12, 4, Charsets.US_ASCII)
+                    when (tag) {
+                        "VP8X" -> {
+                            val w = 1 + ((header[24].toInt() and 0xFF) or ((header[25].toInt() and 0xFF) shl 8) or ((header[26].toInt() and 0xFF) shl 16))
+                            val h = 1 + ((header[27].toInt() and 0xFF) or ((header[28].toInt() and 0xFF) shl 8) or ((header[29].toInt() and 0xFF) shl 16))
+                            if (w > 0 && h > 0) return@runCatching w to h
+                        }
+                        "VP8 " -> {
+                            val w = ((header[26].toInt() and 0xFF) or ((header[27].toInt() and 0xFF) shl 8)) and 0x3FFF
+                            val h = ((header[28].toInt() and 0xFF) or ((header[29].toInt() and 0xFF) shl 8)) and 0x3FFF
+                            if (w > 0 && h > 0) return@runCatching w to h
+                        }
+                        "VP8L" -> {
+                            val bits =
+                                (header[21].toInt() and 0xFF) or
+                                    ((header[22].toInt() and 0xFF) shl 8) or
+                                    ((header[23].toInt() and 0xFF) shl 16) or
+                                    ((header[24].toInt() and 0xFF) shl 24)
+                            val w = (bits and 0x3FFF) + 1
+                            val h = ((bits ushr 14) and 0x3FFF) + 1
+                            if (w > 0 && h > 0) return@runCatching w to h
+                        }
+                    }
+                }
+                // JPEG (SOF0..SOF15 scan up to 64 KB — avoids slow ImageIO plugin discovery on every page)
+                if (header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte()) {
+                    val buf = ByteArray(65536)
+                    System.arraycopy(header, 0, buf, 0, read)
+                    var total = read
+                    while (total < buf.size) {
+                        val n = input.read(buf, total, buf.size - total)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    var pos = 2
+                    while (pos + 4 < total) {
+                        if ((buf[pos].toInt() and 0xFF) != 0xFF) {
+                            pos++
+                            continue
+                        }
+                        while (pos < total && (buf[pos].toInt() and 0xFF) == 0xFF) pos++
+                        if (pos >= total) break
+                        val marker = buf[pos++].toInt() and 0xFF
+                        if (marker == 0xD9 || marker == 0xDA) break
+                        if (marker == 0x01 || (marker in 0xD0..0xD8)) continue
+                        if (pos + 1 >= total) break
+                        val segLen = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
+                        if (segLen < 2) break
+                        val isSof =
+                            (marker in 0xC0..0xC3) ||
+                                (marker in 0xC5..0xC7) ||
+                                (marker in 0xC9..0xCB) ||
+                                (marker in 0xCD..0xCF)
+                        if (isSof && pos + 6 < total) {
+                            val h = ((buf[pos + 3].toInt() and 0xFF) shl 8) or (buf[pos + 4].toInt() and 0xFF)
+                            val w = ((buf[pos + 5].toInt() and 0xFF) shl 8) or (buf[pos + 6].toInt() and 0xFF)
+                            if (w > 0 && h > 0) return@runCatching w to h
+                            break
+                        }
+                        pos += segLen
+                    }
+                }
+                null
+            }
         }.getOrNull()
 
     private fun readImageDimensions(file: File): Pair<Int, Int>? =
@@ -2048,7 +2159,9 @@ object AiUpscaleService {
                     }
                     for (pageIndex in pagesToRun) {
                         val produced =
-                            File(outDir, "$pageIndex.webp").takeIf { it.isFile && it.length() > 0L }
+                            File(outDir, "$pageIndex.jpg").takeIf { it.isFile && it.length() > 0L }
+                                ?: File(outDir, "$pageIndex.jpeg").takeIf { it.isFile && it.length() > 0L }
+                                ?: File(outDir, "$pageIndex.webp").takeIf { it.isFile && it.length() > 0L }
                                 ?: outDir
                                     .listFiles()
                                     .orEmpty()

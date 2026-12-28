@@ -25,8 +25,23 @@ object OcrCacheStore {
     private val logger = KotlinLogging.logger {}
     private val applicationDirs: ApplicationDirs by lazy { Injekt.get() }
     private const val CACHE_VERSION_PREFIX = "v5:"
+    private const val MAX_MEMORY_CACHE_ENTRIES = 64
+    private const val MAX_DB_CACHE_ROWS = 5_000
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val dbLock = Any()
+
+    private data class MemoryCacheKey(
+        val chapterId: Int,
+        val pageIndex: Int,
+        val ocrLang: String,
+    )
+
+    private data class MemoryCacheEntry(
+        val rawHash: String,
+        val result: OcrPageResult,
+    )
+
+    private val memoryCache = LinkedHashMap<MemoryCacheKey, MemoryCacheEntry>(MAX_MEMORY_CACHE_ENTRIES, 0.75f, true)
 
     @Volatile
     private var connection: Connection? = null
@@ -70,7 +85,35 @@ object OcrCacheStore {
                 ON page_ocr_cache (manga_id, chapter_id)
                 """.trimIndent(),
             )
+            // Purge obsolete cache schema versions and keep DB bounded so ocr.mv.db stays lean on disk
+            runCatching {
+                st.executeUpdate("DELETE FROM page_ocr_cache WHERE image_hash NOT LIKE '$CACHE_VERSION_PREFIX%'")
+                st.executeUpdate(
+                    """
+                    DELETE FROM page_ocr_cache
+                    WHERE (chapter_id, page_index, ocr_lang) NOT IN (
+                        SELECT chapter_id, page_index, ocr_lang
+                        FROM page_ocr_cache
+                        ORDER BY created_at DESC
+                        LIMIT $MAX_DB_CACHE_ROWS
+                    )
+                    """.trimIndent(),
+                )
+            }
         }
+    }
+
+    private fun putMemoryCacheLocked(
+        key: MemoryCacheKey,
+        rawHash: String,
+        result: OcrPageResult,
+    ) {
+        memoryCache.remove(key)
+        while (memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+            val eldest = memoryCache.entries.iterator().next().key
+            memoryCache.remove(eldest)
+        }
+        memoryCache[key] = MemoryCacheEntry(rawHash, result.copy(cached = true))
     }
 
     fun getPageCache(
@@ -80,6 +123,12 @@ object OcrCacheStore {
         expectedImageHash: String? = null,
     ): OcrPageResult? =
         synchronized(dbLock) {
+            val memKey = MemoryCacheKey(chapterId, pageIndex, ocrLang)
+            memoryCache[memKey]?.let { memEntry ->
+                if (expectedImageHash == null || memEntry.rawHash == expectedImageHash) {
+                    return@synchronized memEntry.result
+                }
+            }
             runCatching {
                 val conn = getConnection()
                 conn.prepareStatement(
@@ -99,14 +148,17 @@ object OcrCacheStore {
                         val rawHash = storedHash.removePrefix(CACHE_VERSION_PREFIX)
                         if (expectedImageHash != null && rawHash != expectedImageHash) return@runCatching null
                         val bubbles = json.decodeFromString<List<OcrBubble>>(rs.getString("bubbles_json"))
-                        OcrPageResult(
-                            pageIndex = pageIndex,
-                            imageWidth = rs.getInt("image_width"),
-                            imageHeight = rs.getInt("image_height"),
-                            bubbles = bubbles,
-                            modelUsed = rs.getString("model_used"),
-                            cached = true,
-                        )
+                        val loaded =
+                            OcrPageResult(
+                                pageIndex = pageIndex,
+                                imageWidth = rs.getInt("image_width"),
+                                imageHeight = rs.getInt("image_height"),
+                                bubbles = bubbles,
+                                modelUsed = rs.getString("model_used"),
+                                cached = true,
+                            )
+                        putMemoryCacheLocked(memKey, rawHash, loaded)
+                        loaded
                     }
                 }
             }.onFailure { e ->
@@ -122,6 +174,7 @@ object OcrCacheStore {
         imageHash: String,
         result: OcrPageResult,
     ) = synchronized(dbLock) {
+        putMemoryCacheLocked(MemoryCacheKey(chapterId, pageIndex, ocrLang), imageHash, result)
         runCatching {
             val conn = getConnection()
             val bubblesJson = json.encodeToString(result.bubbles)
@@ -150,8 +203,12 @@ object OcrCacheStore {
         }
     }
 
+    private fun dbFileExists(): Boolean = File(File(applicationDirs.dataRoot, "ocr"), "ocr.mv.db").isFile
+
     fun deleteChapterCache(chapterId: Int): Int =
         synchronized(dbLock) {
+            memoryCache.keys.removeIf { it.chapterId == chapterId }
+            if (connection == null && !dbFileExists()) return 0
             runCatching {
                 val conn = getConnection()
                 conn.prepareStatement("DELETE FROM page_ocr_cache WHERE chapter_id = ?").use { ps ->
@@ -161,8 +218,51 @@ object OcrCacheStore {
             }.getOrDefault(0)
         }
 
+    fun deleteMangaCache(
+        mangaId: Int,
+        chapterIds: Collection<Int> = emptyList(),
+    ): Int =
+        synchronized(dbLock) {
+            if (chapterIds.isNotEmpty()) {
+                val idSet = chapterIds.toHashSet()
+                memoryCache.keys.removeIf { it.chapterId in idSet }
+            }
+            if (connection == null && !dbFileExists()) return 0
+            runCatching {
+                val conn = getConnection()
+                conn.prepareStatement("DELETE FROM page_ocr_cache WHERE manga_id = ?").use { ps ->
+                    ps.setInt(1, mangaId)
+                    ps.executeUpdate()
+                }
+            }.getOrDefault(0)
+        }
+
+    fun getMangaCacheSizesBytes(): Map<Int, Long> =
+        synchronized(dbLock) {
+            if (connection == null && !dbFileExists()) return emptyMap()
+            runCatching {
+                val conn = getConnection()
+                val sizes = HashMap<Int, Long>()
+                conn.createStatement().use { st ->
+                    st.executeQuery(
+                        "SELECT manga_id, COALESCE(SUM(LENGTH(bubbles_json)), 0) AS sz FROM page_ocr_cache GROUP BY manga_id",
+                    ).use { rs ->
+                        while (rs.next()) {
+                            val size = rs.getLong("sz")
+                            if (size > 0L) {
+                                sizes[rs.getInt("manga_id")] = size
+                            }
+                        }
+                    }
+                }
+                sizes
+            }.getOrDefault(emptyMap())
+        }
+
     fun clearAllCache(): Int =
         synchronized(dbLock) {
+            memoryCache.clear()
+            if (connection == null && !dbFileExists()) return 0
             runCatching {
                 val conn = getConnection()
                 conn.createStatement().use { st ->

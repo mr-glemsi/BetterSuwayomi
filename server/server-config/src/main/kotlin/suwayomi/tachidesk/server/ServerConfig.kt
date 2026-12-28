@@ -1186,6 +1186,29 @@ class ServerConfig(
         description = "Keep online-read pages in a bounded RAM cache instead of writing them to disk",
     )
 
+    val autoCleanBrowseDataDays: MutableStateFlow<Int> by IntSetting(
+        protoNumber = 104,
+        group = SettingGroup.MISC,
+        privacySafe = true,
+        defaultValue = 7,
+        min = 0,
+        max = 7,
+        customValidator = { value ->
+            if (value == 0 || value == 3 || value == 7) {
+                null
+            } else {
+                "Value ($value) must be 0 (off), 3, or 7"
+            }
+        },
+        customToValidValue = { value ->
+            when (value) {
+                0, 3, 7 -> value
+                else -> 7
+            }
+        },
+        description = "Automatically clean unvisited browse/discover/search series and their cached covers every N days (0 = off, 3 = every 3 days, 7 = every 7 days)",
+    )
+
     /** ****************************************************************** **/
     /**                                                                    **/
     /**                          Renamed settings                          **/

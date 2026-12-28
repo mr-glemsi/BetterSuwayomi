@@ -24,6 +24,7 @@ import uy.kohesive.injekt.api.get
 import java.awt.Color
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.awt.image.DataBufferInt
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.FloatBuffer
@@ -59,6 +60,7 @@ object BubbleDetectorService {
     private const val CONF_THRESHOLD = 0.30f
     private const val NMS_IOU_THRESHOLD = 0.40f
     private const val MAX_BUBBLES_PER_PAGE = 64
+    private val BYTE_TO_UNIT_FLOAT = FloatArray(256) { it / 255.0f }
 
     private val sessionMutex = Mutex()
     private val downloadMutex = Mutex()
@@ -358,7 +360,7 @@ object BubbleDetectorService {
 
         val planeSize = INPUT_SIZE * INPUT_SIZE
         val canvas = BufferedImage(INPUT_SIZE, INPUT_SIZE, BufferedImage.TYPE_INT_RGB)
-        val pixels = IntArray(planeSize)
+        val canvasPixels = (canvas.raster.dataBuffer as DataBufferInt).data
         val inputData = FloatArray(3 * planeSize)
         val inputName = ortSession.inputNames.first()
         val tensorShape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
@@ -420,55 +422,59 @@ object BubbleDetectorService {
             val drawW1 = if (rightWin != null) max(1, (origW * scale1).roundToInt()) else 0
             val drawH1 = if (rightWin != null) max(1, (rightWin.tileH * scale1).roundToInt()) else 0
 
+            // Prepare canvas and float tensor on CPU OUTSIDE inferenceSemaphore so GPU stays saturated across pages
+            withContext(Dispatchers.Default) {
+                val g = canvas.createGraphics()
+                try {
+                    g.color = Color.BLACK
+                    g.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE)
+                    g.setRenderingHint(
+                        RenderingHints.KEY_INTERPOLATION,
+                        RenderingHints.VALUE_INTERPOLATION_BILINEAR,
+                    )
+                    g.drawImage(
+                        image,
+                        0,
+                        0,
+                        drawW0,
+                        drawH0,
+                        0,
+                        leftWin.yStart,
+                        origW,
+                        leftWin.yStart + leftWin.tileH,
+                        null,
+                    )
+                    if (rightWin != null) {
+                        g.drawImage(
+                            image,
+                            rightOffX,
+                            0,
+                            rightOffX + drawW1,
+                            drawH1,
+                            0,
+                            rightWin.yStart,
+                            origW,
+                            rightWin.yStart + rightWin.tileH,
+                            null,
+                        )
+                    }
+                } finally {
+                    g.dispose()
+                }
+
+                val lut = BYTE_TO_UNIT_FLOAT
+                val plane2 = planeSize * 2
+                for (i in 0 until planeSize) {
+                    val rgb = canvasPixels[i]
+                    inputData[i] = lut[(rgb ushr 16) and 0xFF]
+                    inputData[planeSize + i] = lut[(rgb ushr 8) and 0xFF]
+                    inputData[plane2 + i] = lut[rgb and 0xFF]
+                }
+            }
+
             val canvasBoxes =
                 OnnxRuntimeHost.inferenceSemaphore.withPermit {
                     withContext(Dispatchers.IO) {
-                        val g = canvas.createGraphics()
-                        try {
-                            g.color = Color.BLACK
-                            g.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE)
-                            g.setRenderingHint(
-                                RenderingHints.KEY_INTERPOLATION,
-                                RenderingHints.VALUE_INTERPOLATION_BILINEAR,
-                            )
-                            g.drawImage(
-                                image,
-                                0,
-                                0,
-                                drawW0,
-                                drawH0,
-                                0,
-                                leftWin.yStart,
-                                origW,
-                                leftWin.yStart + leftWin.tileH,
-                                null,
-                            )
-                            if (rightWin != null) {
-                                g.drawImage(
-                                    image,
-                                    rightOffX,
-                                    0,
-                                    rightOffX + drawW1,
-                                    drawH1,
-                                    0,
-                                    rightWin.yStart,
-                                    origW,
-                                    rightWin.yStart + rightWin.tileH,
-                                    null,
-                                )
-                            }
-                        } finally {
-                            g.dispose()
-                        }
-
-                        canvas.getRGB(0, 0, INPUT_SIZE, INPUT_SIZE, pixels, 0, INPUT_SIZE)
-                        for (i in 0 until planeSize) {
-                            val rgb = pixels[i]
-                            inputData[i] = ((rgb shr 16) and 0xFF) / 255.0f
-                            inputData[planeSize + i] = ((rgb shr 8) and 0xFF) / 255.0f
-                            inputData[2 * planeSize + i] = (rgb and 0xFF) / 255.0f
-                        }
-
                         OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), tensorShape).use { tensor ->
                             runSessionForBlkOrAll(ortSession, mapOf(inputName to tensor), extractMask = false).use { results ->
                                 parseRawCanvasBoxes(results)
@@ -500,8 +506,9 @@ object BubbleDetectorService {
         val resizedW = max(1, (tileW * scale).roundToInt())
         val resizedH = max(1, (tileH * scale).roundToInt())
 
-        return OnnxRuntimeHost.inferenceSemaphore.withPermit {
-            withContext(Dispatchers.IO) {
+        val planeSize = INPUT_SIZE * INPUT_SIZE
+        val inputData =
+            withContext(Dispatchers.Default) {
                 val canvas = BufferedImage(INPUT_SIZE, INPUT_SIZE, BufferedImage.TYPE_INT_RGB)
                 val g = canvas.createGraphics()
                 try {
@@ -515,19 +522,21 @@ object BubbleDetectorService {
                 } finally {
                     g.dispose()
                 }
-
-                val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-                canvas.getRGB(0, 0, INPUT_SIZE, INPUT_SIZE, pixels, 0, INPUT_SIZE)
-
-                val planeSize = INPUT_SIZE * INPUT_SIZE
-                val inputData = FloatArray(3 * planeSize)
+                val canvasPixels = (canvas.raster.dataBuffer as DataBufferInt).data
+                val data = FloatArray(3 * planeSize)
+                val lut = BYTE_TO_UNIT_FLOAT
+                val plane2 = planeSize * 2
                 for (i in 0 until planeSize) {
-                    val rgb = pixels[i]
-                    inputData[i] = ((rgb shr 16) and 0xFF) / 255.0f
-                    inputData[planeSize + i] = ((rgb shr 8) and 0xFF) / 255.0f
-                    inputData[2 * planeSize + i] = (rgb and 0xFF) / 255.0f
+                    val rgb = canvasPixels[i]
+                    data[i] = lut[(rgb ushr 16) and 0xFF]
+                    data[planeSize + i] = lut[(rgb ushr 8) and 0xFF]
+                    data[plane2 + i] = lut[rgb and 0xFF]
                 }
+                data
+            }
 
+        return OnnxRuntimeHost.inferenceSemaphore.withPermit {
+            withContext(Dispatchers.IO) {
                 val inputName = ortSession.inputNames.first()
                 val tensorShape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), tensorShape).use { tensor ->

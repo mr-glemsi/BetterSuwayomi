@@ -64,6 +64,7 @@ object MangaList {
 
             val mangasToInsert = mangas.filter { !existingMangaUrls.contains(it.url) }
 
+            val nowEpochSec = Instant.now().epochSecond
             val insertedMangaUrlsToId =
                 MangaTable
                     .batchInsert(mangasToInsert) {
@@ -78,6 +79,7 @@ object MangaList {
                         this[MangaTable.thumbnail_url] = it.thumbnail_url
                         this[MangaTable.updateStrategy] = it.update_strategy.name
                         this[MangaTable.memo] = it.memo
+                        this[MangaTable.lastFetchedAt] = nowEpochSec
 
                         this[MangaTable.sourceReference] = sourceId
                     }.associate { Pair(it[MangaTable.url], it[MangaTable.id].value) }
@@ -111,8 +113,14 @@ object MangaList {
                             this[MangaTable.thumbnail_url] = sManga.thumbnail_url ?: manga[MangaTable.thumbnail_url]
                             this[MangaTable.updateStrategy] = sManga.update_strategy.name
                             this[MangaTable.memo] = sManga.memo
+                            this[MangaTable.lastFetchedAt] =
+                                if (!manga[MangaTable.initialized]) {
+                                    nowEpochSec
+                                } else {
+                                    manga[MangaTable.lastFetchedAt]
+                                }
                             if (!sManga.thumbnail_url.isNullOrEmpty() && manga[MangaTable.thumbnail_url] != sManga.thumbnail_url) {
-                                this[MangaTable.thumbnailUrlLastFetched] = Instant.now().epochSecond
+                                this[MangaTable.thumbnailUrlLastFetched] = nowEpochSec
                                 Manga.clearThumbnail(manga[MangaTable.id].value)
                             } else {
                                 this[MangaTable.thumbnailUrlLastFetched] =

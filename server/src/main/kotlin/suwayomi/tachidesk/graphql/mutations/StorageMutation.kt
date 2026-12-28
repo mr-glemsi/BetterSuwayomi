@@ -9,8 +9,10 @@ package suwayomi.tachidesk.graphql.mutations
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.directives.RequirePermissions
+import suwayomi.tachidesk.manga.impl.util.storage.NonLibraryDataFilter
 import suwayomi.tachidesk.manga.impl.util.storage.StorageManager
 import suwayomi.tachidesk.server.JavalinSetup.future
 import suwayomi.tachidesk.server.user.UserPermission
@@ -38,6 +40,23 @@ class StorageMutation {
         val sizeBeforeBytes: Long,
         val sizeAfterBytes: Long,
         val message: String,
+    )
+
+    data class PurgeMangaDataInput(
+        val clientMutationId: String? = null,
+        val mangaIds: List<Int>? = null,
+        val purgeAllNonLibrary: Boolean = false,
+        val filter: NonLibraryDataFilter? = null,
+        val search: String? = null,
+    )
+
+    data class PurgeMangaDataPayload(
+        val clientMutationId: String?,
+        val deletedMangaCount: Int,
+        val resetLibraryMangaCount: Int,
+        val freedBytes: Long,
+        val deletedFiles: Int,
+        val purgedMangaIds: List<Int>,
     )
 
     @RequireAuth
@@ -77,6 +96,44 @@ class StorageMutation {
                 sizeBeforeBytes = result.sizeBeforeBytes,
                 sizeAfterBytes = result.sizeAfterBytes,
                 message = result.message,
+            )
+        }
+
+    @RequireAuth
+    fun purgeMangaData(
+        @GraphQLIgnore
+        userId: Int,
+        input: PurgeMangaDataInput,
+    ): CompletableFuture<PurgeMangaDataPayload> =
+        future {
+            val result =
+                StorageManager.purgeMangaData(
+                    userId = userId,
+                    mangaIds = input.mangaIds,
+                    purgeAllNonLibrary = input.purgeAllNonLibrary,
+                    filter = input.filter,
+                    search = input.search,
+                )
+            PurgeMangaDataPayload(
+                clientMutationId = input.clientMutationId,
+                deletedMangaCount = result.deletedMangaCount,
+                resetLibraryMangaCount = result.resetLibraryMangaCount,
+                freedBytes = result.freedBytes,
+                deletedFiles = result.deletedFiles,
+                purgedMangaIds = result.purgedMangaIds,
+            )
+        }
+
+    @RequireAuth
+    @RequirePermissions(UserPermission.MANAGE_CACHE)
+    fun clearServerLogs(input: ClearStorageCacheInput? = null): CompletableFuture<ClearStorageCachePayload> =
+        future {
+            val result = StorageManager.clearServerLogs()
+            ClearStorageCachePayload(
+                clientMutationId = input?.clientMutationId,
+                freedBytes = result.freedBytes,
+                deletedFiles = result.deletedFiles,
+                deletedDirectories = result.deletedDirectories,
             )
         }
 }

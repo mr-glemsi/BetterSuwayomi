@@ -24,6 +24,7 @@ import uy.kohesive.injekt.api.get
 import java.awt.Color
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.awt.image.DataBufferInt
 import java.io.File
 import java.nio.FloatBuffer
 import java.nio.file.Files
@@ -52,6 +53,7 @@ object LocalOcrService {
     const val MODEL_PP_OCR_LATIN = "pp-ocr-latin"
     const val MODEL_PP_OCR_KO = "pp-ocr-rec"
     const val MODEL_PP_OCR_MULTI = "pp-ocr-v5-multi"
+    private val BYTE_TO_NORM_FLOAT = FloatArray(256) { (it / 127.5f) - 1.0f }
 
     private data class OcrModelSpec(
         val id: String,
@@ -363,37 +365,46 @@ object LocalOcrService {
         if (flatSlices.isEmpty()) return emptyList<OcrBubble>() to modelId
 
         val recognizedTexts = arrayOfNulls<String>(flatSlices.size)
-        OnnxRuntimeHost.inferenceSemaphore.withPermit {
-            withContext(Dispatchers.IO) {
-                // Sort indices by aspect ratio so padded widths inside each batch are tightly matched
-                val sortedIndices =
-                    flatSlices.indices.sortedBy { idx ->
-                        val img = flatSlices[idx].image
-                        img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
-                    }
-                val batchSize = 8
-                var offset = 0
-                while (offset < sortedIndices.size) {
-                    val end = min(sortedIndices.size, offset + batchSize)
-                    val chunkIndices = sortedIndices.subList(offset, end)
-                    val chunkImages = chunkIndices.map { flatSlices[it].image }
-                    val batchResults =
-                        runCatching { recognizeLineBatch(env, loaded.session, loaded.dict, chunkImages) }
+        // Sort indices by aspect ratio so padded widths inside each batch are tightly matched
+        val sortedIndices =
+            flatSlices.indices.sortedBy { idx ->
+                val img = flatSlices[idx].image
+                img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
+            }
+        val batchSize = 8
+        var offset = 0
+        while (offset < sortedIndices.size) {
+            val end = min(sortedIndices.size, offset + batchSize)
+            val chunkIndices = sortedIndices.subList(offset, end)
+            val chunkImages = chunkIndices.map { flatSlices[it].image }
+            // Prepare resized float tensors on CPU outside the GPU semaphore so concurrent pages pipeline smoothly
+            val prepared =
+                withContext(Dispatchers.Default) {
+                    prepareLineBatchTensor(chunkImages)
+                }
+            val batchResults =
+                OnnxRuntimeHost.inferenceSemaphore.withPermit {
+                    withContext(Dispatchers.IO) {
+                        runCatching { runPreparedLineBatch(env, loaded.session, loaded.dict, prepared) }
                             .getOrNull()
-                    if (batchResults != null && batchResults.size == chunkIndices.size) {
-                        for (i in chunkIndices.indices) {
-                            recognizedTexts[chunkIndices[i]] = batchResults[i]
-                        }
-                    } else {
+                    }
+                }
+            if (batchResults != null && batchResults.size == chunkIndices.size) {
+                for (i in chunkIndices.indices) {
+                    recognizedTexts[chunkIndices[i]] = batchResults[i]
+                }
+            } else {
+                OnnxRuntimeHost.inferenceSemaphore.withPermit {
+                    withContext(Dispatchers.IO) {
                         for (idx in chunkIndices) {
                             recognizedTexts[idx] =
                                 runCatching { recognizeSingleLine(env, loaded.session, loaded.dict, flatSlices[idx].image) }
                                     .getOrNull()
                         }
                     }
-                    offset = end
                 }
             }
+            offset = end
         }
 
         val invW = 1f / image.width.coerceAtLeast(1)
@@ -907,57 +918,71 @@ object LocalOcrService {
         return out
     }
 
-    private fun recognizeLineBatch(
-        env: ai.onnxruntime.OrtEnvironment,
-        sess: OrtSession,
-        dict: List<String>,
-        lineImgs: List<BufferedImage>,
-    ): List<String> {
-        if (lineImgs.isEmpty()) return emptyList()
-        if (lineImgs.size == 1) return listOf(recognizeSingleLine(env, sess, dict, lineImgs.first()))
+    private class PreparedLineBatch(
+        val batchN: Int,
+        val targetH: Int,
+        val batchW: Int,
+        val inputData: FloatArray,
+    )
 
+    private fun prepareLineBatchTensor(lineImgs: List<BufferedImage>): PreparedLineBatch {
         val targetH = 48
         val widths =
-            lineImgs.map { img ->
+            IntArray(lineImgs.size) { idx ->
+                val img = lineImgs[idx]
                 val aspect = img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
                 (targetH * aspect).roundToInt().coerceIn(32, 640)
             }
-        val batchW = widths.max().coerceIn(32, 640)
+        var batchW = 32
+        for (w in widths) {
+            if (w > batchW) batchW = w
+        }
+        batchW = batchW.coerceIn(32, 640)
         val batchN = lineImgs.size
         val plane = batchW * targetH
+        val plane2 = plane * 2
         val stride = 3 * plane
         val inputData = FloatArray(batchN * stride)
+        val lut = BYTE_TO_NORM_FLOAT
 
-        val pixels = IntArray(plane)
-        for (b in 0 until batchN) {
-            val targetW = widths[b]
-            val canvas = BufferedImage(batchW, targetH, BufferedImage.TYPE_INT_RGB)
-            val g = canvas.createGraphics()
-            try {
+        // Reuse ONE canvas + Graphics2D across all lines in the batch chunk (zero per-line BufferedImage churn)
+        val canvas = BufferedImage(batchW, targetH, BufferedImage.TYPE_INT_RGB)
+        val canvasPixels = (canvas.raster.dataBuffer as DataBufferInt).data
+        val g = canvas.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+            for (b in 0 until batchN) {
                 g.color = Color.WHITE
                 g.fillRect(0, 0, batchW, targetH)
-                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-                g.drawImage(lineImgs[b], 0, 0, targetW, targetH, null)
-            } finally {
-                g.dispose()
+                g.drawImage(lineImgs[b], 0, 0, widths[b], targetH, null)
+                val baseOff = b * stride
+                for (i in 0 until plane) {
+                    val rgb = canvasPixels[i]
+                    inputData[baseOff + i] = lut[(rgb ushr 16) and 0xFF]
+                    inputData[baseOff + plane + i] = lut[(rgb ushr 8) and 0xFF]
+                    inputData[baseOff + plane2 + i] = lut[rgb and 0xFF]
+                }
             }
-            canvas.getRGB(0, 0, batchW, targetH, pixels, 0, batchW)
-            val baseOff = b * stride
-            for (i in 0 until plane) {
-                val rgb = pixels[i]
-                inputData[baseOff + i] = (((rgb shr 16) and 0xFF) / 127.5f) - 1.0f
-                inputData[baseOff + plane + i] = (((rgb shr 8) and 0xFF) / 127.5f) - 1.0f
-                inputData[baseOff + 2 * plane + i] = ((rgb and 0xFF) / 127.5f) - 1.0f
-            }
+        } finally {
+            g.dispose()
         }
+        return PreparedLineBatch(batchN, targetH, batchW, inputData)
+    }
 
+    private fun runPreparedLineBatch(
+        env: ai.onnxruntime.OrtEnvironment,
+        sess: OrtSession,
+        dict: List<String>,
+        prepared: PreparedLineBatch,
+    ): List<String> {
+        if (prepared.batchN == 0) return emptyList()
         val inputName = sess.inputNames.first()
-        val shape = longArrayOf(batchN.toLong(), 3, targetH.toLong(), batchW.toLong())
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), shape).use { tensor ->
+        val shape = longArrayOf(prepared.batchN.toLong(), 3, prepared.targetH.toLong(), prepared.batchW.toLong())
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(prepared.inputData), shape).use { tensor ->
             sess.run(mapOf(inputName to tensor)).use { results ->
-                val outTensor = results[0] as? OnnxTensor ?: return List(batchN) { "" }
+                val outTensor = results[0] as? OnnxTensor ?: return List(prepared.batchN) { "" }
                 val outShape = outTensor.info.shape
-                if (outShape.size != 3 || outShape[0].toInt() != batchN) {
+                if (outShape.size != 3 || outShape[0].toInt() != prepared.batchN) {
                     throw IllegalStateException("Unexpected batch output shape")
                 }
                 val timeSteps = outShape[1].toInt()
@@ -966,7 +991,7 @@ object LocalOcrService {
                 val flat = FloatArray(fb.remaining())
                 fb.get(flat)
                 val itemSize = timeSteps * vocabSize
-                return List(batchN) { b ->
+                return List(prepared.batchN) { b ->
                     val slice = flat.copyOfRange(b * itemSize, (b + 1) * itemSize)
                     ctcGreedyDecode(slice, timeSteps, vocabSize, dict)
                 }
@@ -995,17 +1020,16 @@ object LocalOcrService {
             g.dispose()
         }
 
-        val pixels = IntArray(targetW * targetH)
-        resized.getRGB(0, 0, targetW, targetH, pixels, 0, targetW)
-
+        val pixels = (resized.raster.dataBuffer as DataBufferInt).data
         val plane = targetW * targetH
+        val plane2 = plane * 2
         val inputData = FloatArray(3 * plane)
+        val lut = BYTE_TO_NORM_FLOAT
         for (i in 0 until plane) {
             val rgb = pixels[i]
-            // PP-OCR normalization: (pixel / 255.0 - 0.5) / 0.5 => [-1, 1]
-            inputData[i] = (((rgb shr 16) and 0xFF) / 127.5f) - 1.0f
-            inputData[plane + i] = (((rgb shr 8) and 0xFF) / 127.5f) - 1.0f
-            inputData[2 * plane + i] = ((rgb and 0xFF) / 127.5f) - 1.0f
+            inputData[i] = lut[(rgb ushr 16) and 0xFF]
+            inputData[plane + i] = lut[(rgb ushr 8) and 0xFF]
+            inputData[plane2 + i] = lut[rgb and 0xFF]
         }
 
         val inputName = sess.inputNames.first()

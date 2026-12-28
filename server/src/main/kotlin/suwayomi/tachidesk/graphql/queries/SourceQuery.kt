@@ -15,10 +15,27 @@ import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.source.online.HttpSource
 import graphql.schema.DataFetchingEnvironment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.internal.http2.StreamResetException
+import java.io.EOFException
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -82,6 +99,95 @@ data class SourceCloudflareCheckType(
 )
 
 class SourceQuery {
+    internal companion object {
+        private const val PROBE_CONNECT_TIMEOUT_MS = 8_000L
+        private const val PROBE_READ_TIMEOUT_MS = 10_000L
+        private const val PROBE_CALL_TIMEOUT_MS = 12_000L
+        private const val PROBE_MAX_ATTEMPTS = 4
+        private const val PROBE_RETRY_BUDGET_MS = 25_000L
+        private val PROBE_RETRY_DELAYS_MS = longArrayOf(350L, 800L, 1_500L)
+
+        internal fun isTransientProbeException(throwable: Throwable): Boolean {
+            var current: Throwable? = throwable
+            var sawTransient = false
+            var depth = 0
+            while (current != null && depth < 8) {
+                when (current) {
+                    is SSLPeerUnverifiedException,
+                    is CertificateException,
+                    is CertPathValidatorException,
+                    is UnknownHostException,
+                    -> return false
+
+                    is SocketException,
+                    is SocketTimeoutException,
+                    is InterruptedIOException,
+                    is EOFException,
+                    is ConnectException,
+                    is ProtocolException,
+                    is StreamResetException,
+                    is SSLException,
+                    -> sawTransient = true
+                }
+                current = current.cause
+                depth += 1
+            }
+            if (sawTransient) return true
+            if (throwable !is IOException) return false
+            val msg = throwable.message?.lowercase().orEmpty()
+            return msg.contains("connection reset") ||
+                msg.contains("timeout") ||
+                msg.contains("timed out") ||
+                msg.contains("unexpected end of stream") ||
+                msg.contains("broken pipe") ||
+                msg.contains("reset by peer")
+        }
+    }
+
+    private suspend fun <T> executeProbeWithRetry(
+        baseClient: OkHttpClient,
+        request: Request,
+        maxAttempts: Int = PROBE_MAX_ATTEMPTS,
+        retryBudgetMs: Long = PROBE_RETRY_BUDGET_MS,
+        retryDelaysMs: LongArray = PROBE_RETRY_DELAYS_MS,
+        block: (Response) -> T,
+    ): T {
+        val startedAt = System.currentTimeMillis()
+        var attempt = 1
+        while (true) {
+            var retryPool: ConnectionPool? = null
+            val attemptClient =
+                if (attempt == 1) {
+                    baseClient
+                } else {
+                    ConnectionPool(0, 1, TimeUnit.MILLISECONDS).let { pool ->
+                        retryPool = pool
+                        baseClient
+                            .newBuilder()
+                            .connectionPool(pool)
+                            .apply {
+                                if (attempt >= 3) {
+                                    protocols(listOf(Protocol.HTTP_1_1))
+                                }
+                            }.build()
+                    }
+                }
+            try {
+                return attemptClient.newCall(request).execute().use(block)
+            } catch (e: IOException) {
+                val delayMs = retryDelaysMs.getOrElse(attempt - 1) { retryDelaysMs.last() }
+                val elapsedMs = System.currentTimeMillis() - startedAt
+                if (attempt >= maxAttempts || !isTransientProbeException(e) || elapsedMs + delayMs >= retryBudgetMs) {
+                    throw e
+                }
+                delay(delayMs)
+                attempt += 1
+            } finally {
+                retryPool?.evictAll()
+            }
+        }
+    }
+
     private fun classifyProbeResponse(
         sourceId: Long,
         targetUrl: String,
@@ -162,9 +268,9 @@ class SourceQuery {
                         .newBuilder()
                         .apply {
                             interceptors().removeAll { it is CloudflareInterceptor }
-                        }.connectTimeout(10, TimeUnit.SECONDS)
-                        .readTimeout(10, TimeUnit.SECONDS)
-                        .callTimeout(15, TimeUnit.SECONDS)
+                        }.connectTimeout(PROBE_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .readTimeout(PROBE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .callTimeout(PROBE_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         .build()
 
                 val request =
@@ -176,9 +282,11 @@ class SourceQuery {
                         .build()
 
                 try {
-                    val syncedUa = network.defaultUserAgentProvider()
+                    val syncedUa =
+                        network.clearanceAgents.find(httpUrl.host)
+                            ?: network.defaultUserAgentProvider()
                     val firstResult =
-                        probeClient.newCall(request).execute().use { response ->
+                        executeProbeWithRetry(probeClient, request) { response ->
                             val hasClearanceAfter =
                                 (network.cookieStore.get(response.request.url) + network.cookieStore.get(httpUrl))
                                     .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
@@ -204,15 +312,15 @@ class SourceQuery {
 
                     val probeResult =
                         firstResult
-                            ?: probeClient
-                                .newCall(request.newBuilder().header("User-Agent", syncedUa).build())
-                                .execute()
-                                .use { retryResponse ->
-                                    val hasClearanceAfter =
-                                        (network.cookieStore.get(retryResponse.request.url) + network.cookieStore.get(httpUrl))
-                                            .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
-                                    classifyProbeResponse(sourceId, targetUrl, retryResponse, hasClearanceAfter)
-                                }
+                            ?: executeProbeWithRetry(
+                                probeClient,
+                                request.newBuilder().header("User-Agent", syncedUa).build(),
+                            ) { retryResponse ->
+                                val hasClearanceAfter =
+                                    (network.cookieStore.get(retryResponse.request.url) + network.cookieStore.get(httpUrl))
+                                        .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                                classifyProbeResponse(sourceId, targetUrl, retryResponse, hasClearanceAfter)
+                            }
 
                     if (probeResult.status == SourceCloudflareStatus.CLOUDFLARE_REQUIRED &&
                         KcefCloudflareSolver.isAvailable() &&
@@ -220,21 +328,21 @@ class SourceQuery {
                     ) {
                         val solveResult = KcefCloudflareSolver.solveForRequest(httpUrl)
                         if (solveResult is KcefCloudflareSolver.SolveResult.Success) {
-                            return@withContext probeClient
-                                .newCall(request.newBuilder().header("User-Agent", solveResult.userAgent).build())
-                                .execute()
-                                .use { postSolveResponse ->
-                                    val hasClearanceAfter =
-                                        (network.cookieStore.get(postSolveResponse.request.url) + network.cookieStore.get(httpUrl))
-                                            .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
-                                    val classified =
-                                        classifyProbeResponse(sourceId, targetUrl, postSolveResponse, hasClearanceAfter)
-                                    if (classified.status == SourceCloudflareStatus.OK) {
-                                        classified.copy(message = "Auto-cleared in background")
-                                    } else {
-                                        classified
-                                    }
+                            return@withContext executeProbeWithRetry(
+                                probeClient,
+                                request.newBuilder().header("User-Agent", solveResult.userAgent).build(),
+                            ) { postSolveResponse ->
+                                val hasClearanceAfter =
+                                    (network.cookieStore.get(postSolveResponse.request.url) + network.cookieStore.get(httpUrl))
+                                        .any { it.name in CloudflareInterceptor.COOKIE_NAMES }
+                                val classified =
+                                    classifyProbeResponse(sourceId, targetUrl, postSolveResponse, hasClearanceAfter)
+                                if (classified.status == SourceCloudflareStatus.OK) {
+                                    classified.copy(message = "Auto-cleared in background")
+                                } else {
+                                    classified
                                 }
+                            }
                         }
                     }
 
