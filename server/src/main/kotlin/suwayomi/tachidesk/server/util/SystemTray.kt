@@ -50,7 +50,8 @@ object SystemTray {
 
                 val icon = ServerConfig::class.java.getResource("/icon/faviconlogo.png")
 
-                // systemTray.setTooltip("Tachidesk")
+                // Keep tooltip non-null so dorkbox _WindowsNativeTray.show() does not throw NPE on WM_TASKBARCREATED
+                systemTray.setTooltip("BetterSuwayomi")
                 systemTray.setImage(icon)
                 // systemTray.status = "No Mail"
 

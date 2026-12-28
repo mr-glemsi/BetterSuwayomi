@@ -146,6 +146,10 @@ object LocalOcrService {
         val angleDeg: Float,
         val cropCenterX: Float,
         val cropCenterY: Float,
+        val expandedX: Float = 0f,
+        val expandedY: Float = 0f,
+        val expandedW: Float = 0f,
+        val expandedH: Float = 0f,
     )
 
     private data class SkewEstimate(
@@ -342,10 +346,19 @@ object LocalOcrService {
 
         val allPlans = ArrayList<BubbleSlicePlan>(bubbles.size)
         for (bubble in bubbles) {
-            val x1 = (bubble.x * image.width).roundToInt().coerceIn(0, image.width - 1)
-            val y1 = (bubble.y * image.height).roundToInt().coerceIn(0, image.height - 1)
-            val x2 = ((bubble.x + bubble.width) * image.width).roundToInt().coerceIn(x1 + 1, image.width)
-            val y2 = ((bubble.y + bubble.height) * image.height).roundToInt().coerceIn(y1 + 1, image.height)
+            val rawX1 = (bubble.x * image.width).roundToInt().coerceIn(0, image.width - 1)
+            val rawY1 = (bubble.y * image.height).roundToInt().coerceIn(0, image.height - 1)
+            val rawX2 = ((bubble.x + bubble.width) * image.width).roundToInt().coerceIn(rawX1 + 1, image.width)
+            val rawY2 = ((bubble.y + bubble.height) * image.height).roundToInt().coerceIn(rawY1 + 1, image.height)
+            val (x1, y1, x2, y2) =
+                expandClippedTextCrop(
+                    image = image,
+                    x1 = rawX1,
+                    y1 = rawY1,
+                    x2 = rawX2,
+                    y2 = rawY2,
+                    isDarkBg = bubble.isDarkBg,
+                )
             val crop = image.getSubimage(x1, y1, x2 - x1, y2 - y1)
             val plan =
                 planBubbleSlices(
@@ -357,6 +370,11 @@ object LocalOcrService {
                     pageHeight = image.height,
                     isDarkBg = bubble.isDarkBg,
                     bgColorHex = bubble.bgColorHex,
+                ).copy(
+                    expandedX = x1.toFloat() / image.width.coerceAtLeast(1),
+                    expandedY = y1.toFloat() / image.height.coerceAtLeast(1),
+                    expandedW = (x2 - x1).toFloat() / image.width.coerceAtLeast(1),
+                    expandedH = (y2 - y1).toFloat() / image.height.coerceAtLeast(1),
                 )
             allPlans.add(plan)
         }
@@ -458,13 +476,17 @@ object LocalOcrService {
 
             val joinedText = recognizedLines.joinToString(" ") { it.text }.trim()
             if (joinedText.isNotEmpty()) {
+                val outX = if (plan.expandedW > 0f) min(bubble.x, plan.expandedX) else bubble.x
+                val outY = if (plan.expandedH > 0f) min(bubble.y, plan.expandedY) else bubble.y
+                val outX2 = if (plan.expandedW > 0f) max(bubble.x + bubble.width, plan.expandedX + plan.expandedW) else bubble.x + bubble.width
+                val outY2 = if (plan.expandedH > 0f) max(bubble.y + bubble.height, plan.expandedY + plan.expandedH) else bubble.y + bubble.height
                 outBubbles.add(
                     OcrBubble(
                         id = bubble.id,
-                        x = bubble.x,
-                        y = bubble.y,
-                        width = bubble.width,
-                        height = bubble.height,
+                        x = outX,
+                        y = outY,
+                        width = outX2 - outX,
+                        height = outY2 - outY,
                         text = joinedText,
                         lines = recognizedLines,
                         bgColorHex = bubble.bgColorHex,
@@ -918,20 +940,133 @@ object LocalOcrService {
         return out
     }
 
-    private class PreparedLineBatch(
+    internal data class IntRect(
+        val x1: Int,
+        val y1: Int,
+        val x2: Int,
+        val y2: Int,
+    )
+
+    /**
+     * When the bubble detector returns a tight box that slices vertically through the first or last line
+     * of dialogue (leaving active letter strokes right on the top/bottom crop boundary), gently expands
+     * outward strictly within the horizontal span of those clipped strokes until a clean background gap
+     * appears — aborting immediately if a solid bubble/panel border is hit.
+     */
+    internal fun expandClippedTextCrop(
+        image: BufferedImage,
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        isDarkBg: Boolean,
+    ): IntRect {
+        val w = x2 - x1
+        val h = y2 - y1
+        if (w < 16 || h < 16) return IntRect(x1, y1, x2, y2)
+
+        val lumThr = if (isDarkBg) 130 else 145
+        val inset = min(6, w / 10)
+        val scanStartX = (x1 + inset).coerceIn(x1, x2 - 1)
+        val scanEndX = (x2 - inset).coerceIn(scanStartX + 1, x2)
+        val spanW = scanEndX - scanStartX
+        val minInk = max(2, (spanW * 0.015f).roundToInt())
+        val maxBorderInk = (spanW * 0.68f).roundToInt()
+        val maxExpand = max(24, min(72, (h * 0.35f).roundToInt()))
+
+        fun isInkPixel(
+            px: Int,
+            py: Int,
+        ): Boolean {
+            val rgb = image.getRGB(px, py)
+            val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+            return if (isDarkBg) lum > lumThr else lum < lumThr
+        }
+
+        fun scanEdgeInkSpan(edgeY: Int): Triple<Int, Int, Int> {
+            var count = 0
+            var minX = scanEndX
+            var maxX = -1
+            for (px in scanStartX until scanEndX) {
+                if (isInkPixel(px, edgeY)) {
+                    count++
+                    if (px < minX) minX = px
+                    if (px > maxX) maxX = px
+                }
+            }
+            return Triple(count, minX, maxX)
+        }
+
+        fun expandVertical(
+            edgeY: Int,
+            step: Int,
+            limitY: Int,
+        ): Int {
+            val (edgeCount, edgeMinX, edgeMaxX) = scanEdgeInkSpan(edgeY)
+            if (edgeCount < minInk || edgeCount > maxBorderInk || edgeMaxX <= edgeMinX) {
+                return edgeY
+            }
+            val subX1 = (edgeMinX - 8).coerceIn(x1, x2 - 1)
+            val subX2 = (edgeMaxX + 9).coerceIn(subX1 + 1, x2)
+            val subW = subX2 - subX1
+            val subMinInk = max(2, (subW * 0.03f).roundToInt())
+
+            var y = edgeY + step
+            var moved = 0
+            var emptyRun = 0
+            var lastInkY = edgeY
+            while (moved < maxExpand && y in 0 until image.height && (if (step > 0) y < limitY else y >= limitY)) {
+                var fullRowInk = 0
+                var subInk = 0
+                for (px in scanStartX until scanEndX) {
+                    if (isInkPixel(px, y)) {
+                        fullRowInk++
+                        if (px in subX1 until subX2) subInk++
+                    }
+                }
+                if (fullRowInk > maxBorderInk) {
+                    // Hit a continuous horizontal wall/border — abort expansion to avoid eating frame lines
+                    return edgeY
+                }
+                if (subInk >= subMinInk) {
+                    lastInkY = y
+                    emptyRun = 0
+                } else {
+                    emptyRun++
+                    if (emptyRun >= 3) {
+                        val padded = (lastInkY + step * 4).coerceIn(0, image.height - 1)
+                        return padded
+                    }
+                }
+                y += step
+                moved++
+            }
+            // Did not find a clean closing gap within maxExpand — do not over-expand into art/borders
+            return edgeY
+        }
+
+        val expandedTop = expandVertical(edgeY = y1, step = -1, limitY = 0)
+        val expandedBottomEdge = expandVertical(edgeY = y2 - 1, step = 1, limitY = image.height)
+        val newY1 = expandedTop.coerceIn(0, y1)
+        val newY2 = (expandedBottomEdge + 1).coerceIn(y2, image.height)
+        return IntRect(x1, newY1, x2, newY2)
+    }
+
+    internal class PreparedLineBatch(
         val batchN: Int,
         val targetH: Int,
         val batchW: Int,
+        val drawWidths: IntArray,
         val inputData: FloatArray,
     )
 
-    private fun prepareLineBatchTensor(lineImgs: List<BufferedImage>): PreparedLineBatch {
+    internal fun prepareLineBatchTensor(lineImgs: List<BufferedImage>): PreparedLineBatch {
         val targetH = 48
         val widths =
             IntArray(lineImgs.size) { idx ->
                 val img = lineImgs[idx]
                 val aspect = img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
-                (targetH * aspect).roundToInt().coerceIn(32, 640)
+                (targetH * aspect).roundToInt().coerceIn(8, 640)
             }
         var batchW = 32
         for (w in widths) {
@@ -942,6 +1077,8 @@ object LocalOcrService {
         val plane = batchW * targetH
         val plane2 = plane * 2
         val stride = 3 * plane
+        // FloatArray defaults to 0.0f — matching PaddleOCR RecResizeImg right-side zero-padding.
+        // Filling right padding with white (+1.0f) causes PP-OCRv5 SVTR to hallucinate on shorter batched lines.
         val inputData = FloatArray(batchN * stride)
         val lut = BYTE_TO_NORM_FLOAT
 
@@ -952,21 +1089,26 @@ object LocalOcrService {
         try {
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
             for (b in 0 until batchN) {
+                val drawW = widths[b]
                 g.color = Color.WHITE
-                g.fillRect(0, 0, batchW, targetH)
-                g.drawImage(lineImgs[b], 0, 0, widths[b], targetH, null)
+                g.fillRect(0, 0, drawW, targetH)
+                g.drawImage(lineImgs[b], 0, 0, drawW, targetH, null)
                 val baseOff = b * stride
-                for (i in 0 until plane) {
-                    val rgb = canvasPixels[i]
-                    inputData[baseOff + i] = lut[(rgb ushr 16) and 0xFF]
-                    inputData[baseOff + plane + i] = lut[(rgb ushr 8) and 0xFF]
-                    inputData[baseOff + plane2 + i] = lut[rgb and 0xFF]
+                for (y in 0 until targetH) {
+                    val rowOff = y * batchW
+                    for (x in 0 until drawW) {
+                        val i = rowOff + x
+                        val rgb = canvasPixels[i]
+                        inputData[baseOff + i] = lut[(rgb ushr 16) and 0xFF]
+                        inputData[baseOff + plane + i] = lut[(rgb ushr 8) and 0xFF]
+                        inputData[baseOff + plane2 + i] = lut[rgb and 0xFF]
+                    }
                 }
             }
         } finally {
             g.dispose()
         }
-        return PreparedLineBatch(batchN, targetH, batchW, inputData)
+        return PreparedLineBatch(batchN, targetH, batchW, widths, inputData)
     }
 
     private fun runPreparedLineBatch(
@@ -1005,48 +1147,8 @@ object LocalOcrService {
         dict: List<String>,
         lineImg: BufferedImage,
     ): String {
-        val targetH = 48
-        val aspect = lineImg.width.toFloat() / lineImg.height.toFloat().coerceAtLeast(1f)
-        val targetW = (targetH * aspect).roundToInt().coerceIn(32, 640)
-
-        val resized = BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB)
-        val g = resized.createGraphics()
-        try {
-            g.color = Color.WHITE
-            g.fillRect(0, 0, targetW, targetH)
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-            g.drawImage(lineImg, 0, 0, targetW, targetH, null)
-        } finally {
-            g.dispose()
-        }
-
-        val pixels = (resized.raster.dataBuffer as DataBufferInt).data
-        val plane = targetW * targetH
-        val plane2 = plane * 2
-        val inputData = FloatArray(3 * plane)
-        val lut = BYTE_TO_NORM_FLOAT
-        for (i in 0 until plane) {
-            val rgb = pixels[i]
-            inputData[i] = lut[(rgb ushr 16) and 0xFF]
-            inputData[plane + i] = lut[(rgb ushr 8) and 0xFF]
-            inputData[plane2 + i] = lut[rgb and 0xFF]
-        }
-
-        val inputName = sess.inputNames.first()
-        val shape = longArrayOf(1, 3, targetH.toLong(), targetW.toLong())
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), shape).use { tensor ->
-            sess.run(mapOf(inputName to tensor)).use { results ->
-                val outTensor = results[0] as? OnnxTensor ?: return ""
-                val outShape = outTensor.info.shape
-                if (outShape.size != 3) return ""
-                val timeSteps = outShape[1].toInt()
-                val vocabSize = outShape[2].toInt()
-                val fb = outTensor.floatBuffer
-                val flat = FloatArray(fb.remaining())
-                fb.get(flat)
-                return ctcGreedyDecode(flat, timeSteps, vocabSize, dict)
-            }
-        }
+        val prepared = prepareLineBatchTensor(listOf(lineImg))
+        return runPreparedLineBatch(env, sess, dict, prepared).firstOrNull().orEmpty()
     }
 
     internal fun ctcGreedyDecode(

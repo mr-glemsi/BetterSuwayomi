@@ -223,4 +223,79 @@ class SelectableOcrTest {
         assertEquals(3, slices.size)
         assertTrue(slices[0].y < slices[1].y && slices[1].y < slices[2].y)
     }
+
+    @Test
+    fun `prepareLineBatchTensor zero-pads shorter lines instead of white +1f`() {
+        val narrow = BufferedImage(60, 40, BufferedImage.TYPE_INT_RGB).apply {
+            createGraphics().apply {
+                color = Color.WHITE
+                fillRect(0, 0, 60, 40)
+                color = Color.BLACK
+                fillRect(10, 8, 40, 24)
+                dispose()
+            }
+        }
+        val wide = BufferedImage(240, 40, BufferedImage.TYPE_INT_RGB).apply {
+            createGraphics().apply {
+                color = Color.WHITE
+                fillRect(0, 0, 240, 40)
+                color = Color.BLACK
+                fillRect(10, 8, 220, 24)
+                dispose()
+            }
+        }
+
+        val prepared = LocalOcrService.prepareLineBatchTensor(listOf(narrow, wide))
+        val drawW0 = prepared.drawWidths[0]
+        assertTrue(drawW0 < prepared.batchW, "Expected narrow line ($drawW0) < batchW (${prepared.batchW})")
+
+        val plane = prepared.batchW * prepared.targetH
+        for (c in 0 until 3) {
+            val chOff = c * plane
+            for (y in 0 until prepared.targetH) {
+                val rowOff = chOff + y * prepared.batchW
+                for (x in drawW0 until prepared.batchW) {
+                    assertEquals(
+                        0.0f,
+                        prepared.inputData[rowOff + x],
+                        "Right-side batch padding must be 0.0f (PaddleOCR RecResizeImg) at c=$c y=$y x=$x",
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `expandClippedTextCrop rescues bottom-clipped line without crossing bubble border`() {
+        val page = BufferedImage(400, 300, BufferedImage.TYPE_INT_RGB)
+        val g = page.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 400, 300)
+            // Line 1 inside box
+            g.color = Color.BLACK
+            g.fillRect(120, 60, 160, 28)
+            // Line 2 cut in half by detector y2=140 (actual letters span y=126..158)
+            for (i in 0 until 4) {
+                g.fillRect(150 + i * 26, 126, 14, 32)
+            }
+            // Bubble bottom border well below line 2 (y=210..215)
+            g.fillRect(60, 210, 280, 5)
+        } finally {
+            g.dispose()
+        }
+
+        val expanded =
+            LocalOcrService.expandClippedTextCrop(
+                image = page,
+                x1 = 90,
+                y1 = 50,
+                x2 = 310,
+                y2 = 140,
+                isDarkBg = false,
+            )
+        assertEquals(50, expanded.y1)
+        assertTrue(expanded.y2 >= 158, "Expected y2 >= 158 to include full clipped line, got ${expanded.y2}")
+        assertTrue(expanded.y2 < 200, "Expected y2 < 200 to stop before bubble border, got ${expanded.y2}")
+    }
 }

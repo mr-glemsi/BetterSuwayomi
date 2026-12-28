@@ -24,7 +24,7 @@ import java.sql.DriverManager
 object OcrCacheStore {
     private val logger = KotlinLogging.logger {}
     private val applicationDirs: ApplicationDirs by lazy { Injekt.get() }
-    private const val CACHE_VERSION_PREFIX = "v5:"
+    private const val CACHE_VERSION_PREFIX = "v6:"
     private const val MAX_MEMORY_CACHE_ENTRIES = 64
     private const val MAX_DB_CACHE_ROWS = 5_000
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
