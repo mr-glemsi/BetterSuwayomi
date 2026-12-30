@@ -9,8 +9,10 @@ package suwayomi.tachidesk.manga.impl.util.translation
 
 import java.awt.Color
 import java.awt.image.BufferedImage
+import java.util.BitSet
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SelectableOcrTest {
@@ -297,5 +299,352 @@ class SelectableOcrTest {
         assertEquals(50, expanded.y1)
         assertTrue(expanded.y2 >= 158, "Expected y2 >= 158 to include full clipped line, got ${expanded.y2}")
         assertTrue(expanded.y2 < 200, "Expected y2 < 200 to stop before bubble border, got ${expanded.y2}")
+    }
+
+    @Test
+    fun `resolveContainerAndDoubleLobeBoxes drops 2-child overlapping container box`() {
+        // Reproduces real double-lobe page (012.jpg): upper-left + lower-right lobes + wrapping cls1 container
+        val upperLeft = BubbleDetectorService.RawBox(0.176f, 0.716f, 0.316f, 0.042f, 0.350f)
+        val lowerRight = BubbleDetectorService.RawBox(0.480f, 0.776f, 0.379f, 0.042f, 0.656f)
+        val container = BubbleDetectorService.RawBox(0.197f, 0.702f, 0.667f, 0.115f, 0.468f)
+
+        val resolved =
+            BubbleDetectorService.resolveContainerAndDoubleLobeBoxes(
+                boxes = listOf(lowerRight, container, upperLeft),
+                segWindows = emptyList(),
+                origW = 720,
+                origH = 3000,
+            )
+        assertEquals(2, resolved.size)
+        assertTrue(resolved.any { it.x == upperLeft.x && it.y == upperLeft.y })
+        assertTrue(resolved.any { it.x == lowerRight.x && it.y == lowerRight.y })
+    }
+
+    @Test
+    fun `resolveContainerAndDoubleLobeBoxes rescues uncovered second lobe from 1-child container using seg mask`() {
+        val segSize = 1024
+        val bits = BitSet(segSize * segSize)
+        fun fillSegRect(x1: Int, y1: Int, x2: Int, y2: Int) {
+            for (y in y1 until y2) {
+                for (x in x1 until x2) {
+                    bits.set(y * segSize + x)
+                }
+            }
+        }
+        // Lobe 1 (detected child): upper-left (x=100..400, y=100..260)
+        fillSegRect(120, 120, 380, 160)
+        fillSegRect(120, 190, 380, 230)
+        // Lobe 2 (missed by blk, only inside container): lower-right (x=550..880, y=380..520)
+        fillSegRect(570, 400, 860, 440)
+        fillSegRect(570, 460, 860, 500)
+
+        val segWin =
+            BubbleDetectorService.SegWindowMask(
+                yStart = 0,
+                tileH = 1024,
+                offX = 0f,
+                scale = 1f,
+                bitmask = BubbleDetectorService.SegBitmask(bits, segSize, segSize),
+            )
+        val child = BubbleDetectorService.RawBox(100f / 1024f, 100f / 1024f, 300f / 1024f, 160f / 1024f, 0.75f, segWindowIdx = 0)
+        val container = BubbleDetectorService.RawBox(90f / 1024f, 90f / 1024f, 800f / 1024f, 450f / 1024f, 0.65f, segWindowIdx = 0)
+
+        val resolved =
+            BubbleDetectorService.resolveContainerAndDoubleLobeBoxes(
+                boxes = listOf(container, child),
+                segWindows = listOf(segWin),
+                origW = 1024,
+                origH = 1024,
+            )
+        assertEquals(2, resolved.size)
+        val rescued = resolved.first { it.y > 0.30f }
+        assertTrue(rescued.x > 0.50f, "Expected rescued lobe on right side, got x=${rescued.x}")
+        assertTrue(rescued.x + rescued.width < 0.90f, "Expected tight rescued width, got x2=${rescued.x + rescued.width}")
+    }
+
+    @Test
+    fun `resolveContainerAndDoubleLobeBoxes splits childless diagonal double-lobe but keeps centered single bubble`() {
+        val segSize = 1024
+        val bits = BitSet(segSize * segSize)
+        fun fillSegRect(x1: Int, y1: Int, x2: Int, y2: Int) {
+            for (y in y1 until y2) {
+                for (x in x1 until x2) {
+                    bits.set(y * segSize + x)
+                }
+            }
+        }
+        // Childless diagonal double-lobe in y=50..320
+        fillSegRect(120, 70, 380, 95)
+        fillSegRect(130, 108, 370, 133)
+        // Big gap + strong horizontal shift -> lower-right lobe
+        fillSegRect(520, 210, 820, 235)
+        fillSegRect(530, 248, 810, 273)
+
+        // Centered normal single-lobe bubble in y=550..720 (even with a slightly taller paragraph gap)
+        fillSegRect(260, 570, 740, 595)
+        fillSegRect(280, 610, 720, 635)
+        fillSegRect(270, 670, 730, 695)
+
+        val segWin =
+            BubbleDetectorService.SegWindowMask(
+                yStart = 0,
+                tileH = 1024,
+                offX = 0f,
+                scale = 1f,
+                bitmask = BubbleDetectorService.SegBitmask(bits, segSize, segSize),
+            )
+        val doubleLobe = BubbleDetectorService.RawBox(100f / 1024f, 50f / 1024f, 750f / 1024f, 260f / 1024f, 0.80f, segWindowIdx = 0)
+        val singleCentered = BubbleDetectorService.RawBox(240f / 1024f, 550f / 1024f, 520f / 1024f, 170f / 1024f, 0.90f, segWindowIdx = 0)
+
+        val resolved =
+            BubbleDetectorService.resolveContainerAndDoubleLobeBoxes(
+                boxes = listOf(doubleLobe, singleCentered),
+                segWindows = listOf(segWin),
+                origW = 1024,
+                origH = 1024,
+            )
+        assertEquals(3, resolved.size, "Expected double-lobe split into 2 + single bubble kept as 1")
+        assertEquals(1, resolved.count { it.y > 0.50f }, "Centered single bubble must not be split")
+    }
+
+    @Test
+    fun `dedupeOverlappingOcrBubbles removes duplicate fragment line overlapping full bubble`() {
+        val full =
+            OcrBubble(
+                id = 1,
+                x = 0.20f,
+                y = 0.30f,
+                width = 0.40f,
+                height = 0.06f,
+                text = "WAIT... THIS ISN'T ASABELLE'S PALACE.",
+                lines =
+                    listOf(
+                        OcrLine(0.22f, 0.305f, 0.36f, 0.015f, "WAIT... THIS ISN'T"),
+                        OcrLine(0.24f, 0.325f, 0.32f, 0.015f, "ASABELLE'S"),
+                        OcrLine(0.30f, 0.345f, 0.20f, 0.015f, "PALACE."),
+                    ),
+            )
+        val frag =
+            OcrBubble(
+                id = 2,
+                x = 0.29f,
+                y = 0.344f,
+                width = 0.22f,
+                height = 0.018f,
+                text = "PALACE.",
+                lines = listOf(OcrLine(0.30f, 0.345f, 0.20f, 0.015f, "PALACE.")),
+            )
+
+        val deduped = LocalOcrService.dedupeOverlappingOcrBubbles(listOf(full, frag))
+        assertEquals(1, deduped.size)
+        assertEquals(full.text, deduped[0].text)
+    }
+
+    @Test
+    fun `dedupeOverlappingOcrBubbles trims leaked boundary line from neighboring bubble`() {
+        val header =
+            OcrBubble(
+                id = 1,
+                x = 0.17f,
+                y = 0.02f,
+                width = 0.55f,
+                height = 0.04f,
+                text = "[ACCEPTANCE LETTER]",
+                lines = listOf(OcrLine(0.20f, 0.034f, 0.51f, 0.017f, "[ACCEPTANCE LETTER]")),
+                angle = -12f,
+            )
+        val body =
+            OcrBubble(
+                id = 2,
+                x = 0.04f,
+                y = 0.044f,
+                width = 0.61f,
+                height = 0.105f,
+                text = "ACCEPIA TYPE OF ADMISSION: EARLY ADMISSION",
+                lines =
+                    listOf(
+                        OcrLine(0.24f, 0.040f, 0.30f, 0.013f, "ACCEPIA"),
+                        OcrLine(0.08f, 0.076f, 0.50f, 0.009f, "TYPE OF ADMISSION: EARLY ADMISSION"),
+                    ),
+                angle = -12f,
+            )
+
+        val cleaned = LocalOcrService.dedupeOverlappingOcrBubbles(listOf(header, body))
+        assertEquals(2, cleaned.size)
+        assertEquals("TYPE OF ADMISSION: EARLY ADMISSION", cleaned[1].text)
+        assertEquals(1, cleaned[1].lines.size)
+    }
+
+    @Test
+    fun `planBubbleSlices deskews tilted lettering over gray paper stamp via core-ink fallback`() {
+        val img = BufferedImage(440, 170, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 440, 170)
+            // Medium-gray circular stamp (lum ~ 135, below default threshold 145, above core threshold 95)
+            g.color = Color(135, 135, 135)
+            g.fillOval(130, 10, 180, 150)
+            g.color = Color.WHITE
+            g.fillOval(150, 30, 140, 110)
+            // Three crisp black tilted lines (-12 deg) crossing the stamp
+            g.translate(220.0, 85.0)
+            g.rotate(Math.toRadians(-12.0))
+            g.color = Color(18, 18, 18)
+            g.fillRect(-130, -40, 260, 15)
+            g.fillRect(-160, -8, 320, 15)
+            g.fillRect(-110, 24, 220, 15)
+        } finally {
+            g.dispose()
+        }
+
+        val plan = LocalOcrService.planBubbleSlices(1, img, 100, 400, 720, 3000)
+        assertTrue(plan.angleDeg in -15.0f..-9.0f, "Expected ~-12 deg over gray stamp, got ${plan.angleDeg}")
+        assertEquals(3, plan.slices.size)
+    }
+
+    @Test
+    fun `LocalInpaintService groups nearby complex bubbles and erases dark letters on flat bubble`() {
+        val page = BufferedImage(400, 400, BufferedImage.TYPE_INT_RGB)
+        val g = page.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 400, 400)
+            // Gray anti-aliased fringe (RGB 165) around black letter bar inside flat bubble
+            g.color = Color(165, 165, 165)
+            g.fillRect(99, 99, 162, 20)
+            g.color = Color(12, 12, 12)
+            g.fillRect(100, 100, 160, 18)
+        } finally {
+            g.dispose()
+        }
+
+        val flatBubble =
+            OcrBubble(
+                id = 1,
+                x = 0.20f,
+                y = 0.20f,
+                width = 0.50f,
+                height = 0.15f,
+                text = "HELLO WORLD",
+                lines = listOf(OcrLine(0.24f, 0.24f, 0.42f, 0.06f, "HELLO WORLD")),
+                bgColorHex = "#FFFFFF",
+                textColorHex = "#0C0C0C",
+                isDarkBg = false,
+                hasComplexBg = false,
+            )
+        val complexA = flatBubble.copy(id = 2, y = 0.05f, height = 0.08f, hasComplexBg = true)
+        val complexB = flatBubble.copy(id = 3, y = 0.15f, height = 0.08f, hasComplexBg = true)
+
+        val regions = LocalInpaintService.groupComplexBubblesIntoRegions(listOf(complexA, complexB), 720, 3000)
+        assertEquals(1, regions.size, "Nearby complex bubbles on the same document should share 1 LaMa region")
+        assertEquals(2, regions[0].bubbles.size)
+
+        val cleaned = kotlinx.coroutines.runBlocking { LocalInpaintService.cleanPage(page, listOf(flatBubble)) }
+        val centerRgb = cleaned.getRGB(180, 109) and 0xFFFFFF
+        val fringeRgb = cleaned.getRGB(180, 99) and 0xFFFFFF
+        assertEquals(0xFFFFFF, centerRgb, "Flat bubble text pixels should be cleanly erased to white")
+        assertEquals(0xFFFFFF, fringeRgb, "Anti-aliased gray letter fringe must also be cleanly erased to white")
+    }
+
+    @Test
+    fun `planBubbleSlices ignores thin horizontal panel divider at bottom edge when deskewing`() {
+        val img = BufferedImage(440, 160, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 440, 160)
+            // Three tilted text lines (-12 deg)
+            val gRot = img.createGraphics()
+            try {
+                gRot.translate(220.0, 74.0)
+                gRot.rotate(Math.toRadians(-12.0))
+                gRot.color = Color(18, 18, 18)
+                gRot.fillRect(-120, -34, 240, 14)
+                gRot.fillRect(-150, -6, 300, 14)
+                gRot.fillRect(-100, 22, 200, 14)
+            } finally {
+                gRot.dispose()
+            }
+            // Thin 4px solid black horizontal panel divider near bottom edge (like 007.jpg bubble #3)
+            g.color = Color.BLACK
+            g.fillRect(0, 148, 440, 4)
+        } finally {
+            g.dispose()
+        }
+
+        val plan = LocalOcrService.planBubbleSlices(1, img, 100, 400, 720, 3000)
+        assertTrue(plan.angleDeg in -15.0f..-9.0f, "Panel border must not suppress -12 deg deskew, got ${plan.angleDeg}")
+        assertEquals(3, plan.slices.size, "Panel border must not produce a 4th slice or merge lines")
+    }
+
+    @Test
+    fun `ctcGreedyDecodeWithConfidence rejects low-confidence wrong-script hallucinations and keeps crisp text`() {
+        val dict = listOf("", "W", "O", "L", "N")
+        // Already-softmaxed uncertain prediction (0.38 on W, 0.42 on O) -> Korean SFX hallucination
+        val noisyProbs =
+            floatArrayOf(
+                0.30f, 0.38f, 0.12f, 0.10f, 0.10f,
+                0.28f, 0.10f, 0.42f, 0.10f, 0.10f,
+            )
+        val noisy = LocalOcrService.ctcGreedyDecodeWithConfidence(noisyProbs, timeSteps = 2, vocabSize = 5, dict = dict)
+        assertEquals("WO", noisy.text)
+        assertFalse(LocalOcrService.isRecognizedLineReliable(noisy), "Low-confidence 2-char hallucination must be rejected")
+
+        // Crisp high-confidence prediction (0.98 on N, 0.99 on O) -> genuine short English word
+        val crispProbs =
+            floatArrayOf(
+                0.01f, 0.00f, 0.00f, 0.01f, 0.98f,
+                0.00f, 0.00f, 0.99f, 0.01f, 0.00f,
+            )
+        val crisp = LocalOcrService.ctcGreedyDecodeWithConfidence(crispProbs, timeSteps = 2, vocabSize = 5, dict = dict)
+        assertEquals("NO", crisp.text)
+        assertTrue(LocalOcrService.isRecognizedLineReliable(crisp), "High-confidence short dialogue must be kept")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines trims detached edge spine across wide gap and ignores mid-bright blue art`() {
+        // Blue book cover (bg=#2C71D3, lum=104) with white text (#E8F4FF, lum=241),
+        // detached white book spine at left edge, and mid-bright light-blue building windows (#6EACE0, lum=156) below.
+        val img = BufferedImage(260, 120, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color(0x2C, 0x71, 0xD3)
+            g.fillRect(0, 0, 260, 120)
+            // Detached white book spine touching left edge (x=0..12)
+            g.color = Color(0xEC, 0xF4, 0xFF)
+            g.fillRect(0, 16, 12, 34)
+            // Real white title word "LOVE" far to the right (x=140..220, gap=128px >> 1.25*26)
+            g.fillRect(140, 20, 80, 26)
+            // Mid-bright light-blue skyline windows at bottom-right (lum ~ 156, below adaptive threshold ~168)
+            g.color = Color(0x6E, 0xAC, 0xE0)
+            g.fillRect(195, 76, 48, 30)
+        } finally {
+            g.dispose()
+        }
+
+        val slices =
+            LocalOcrService.sliceHorizontalTextLines(
+                crop = img,
+                cropOriginX = 100,
+                cropOriginY = 300,
+                pageWidth = 720,
+                pageHeight = 3000,
+                isDarkBg = true,
+                bgColorHex = "#2C71D3",
+                textColorHex = "#E8F4FF",
+            )
+        assertEquals(1, slices.size, "Mid-bright blue building windows must not produce a bogus second line")
+        assertTrue(slices[0].localW < 110f, "Detached left book spine must be trimmed from line crop, got w=${slices[0].localW}")
+    }
+
+    @Test
+    fun `chunkLineIndicesByAspectRatio isolates extreme short-vs-wide width outliers`() {
+        val shortImg = BufferedImage(48, 32, BufferedImage.TYPE_INT_RGB) // drawW = 72
+        val medImg = BufferedImage(90, 32, BufferedImage.TYPE_INT_RGB) // drawW = 135
+        val wideImg = BufferedImage(320, 32, BufferedImage.TYPE_INT_RGB) // drawW = 480
+        val chunks = LocalOcrService.chunkLineIndicesByAspectRatio(listOf(wideImg, shortImg, medImg))
+        assertTrue(chunks.size >= 2, "Wide 480px line must not be batched with 72px short slice")
+        assertFalse(chunks.any { it.contains(0) && it.contains(1) }, "Short slice and extreme wide slice must be in different batches")
     }
 }

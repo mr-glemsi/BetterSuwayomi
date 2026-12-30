@@ -40,6 +40,7 @@ object MangaAPI {
 
             path("ocr") {
                 post("batch", OcrController.ocrBatch)
+                get("clean-page", OcrController.cleanPage)
                 post("cancel", OcrController.cancelJobs)
                 get("models", OcrController.getModels)
                 post("models/{modelId}/download", OcrController.downloadModel)

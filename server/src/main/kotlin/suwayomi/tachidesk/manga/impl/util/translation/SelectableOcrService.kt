@@ -182,4 +182,63 @@ object SelectableOcrService {
         )
         return result
     }
+
+    /**
+     * Produces (or serves from disk cache) a text-erased JPEG copy of a page for clean browser-translated
+     * reading: flat bubbles use fast outline-safe erasure, while stamped/textured regions use LaMa ONNX
+     * (or boundary diffusion fallback when LaMa is not installed).
+     */
+    suspend fun getCleanPageImage(
+        mangaId: Int,
+        chapterId: Int?,
+        chapterIndex: Int?,
+        pageIndex: Int,
+        ocrLang: String,
+    ): Pair<ByteArray, String> {
+        val resolvedChapterId = resolveChapterId(mangaId, chapterId, chapterIndex)
+        val normLang = ocrLang.trim().lowercase().ifEmpty { "en" }
+
+        val (pageStream, mimeType) =
+            withContext(Dispatchers.IO) {
+                Page.getPageImage(
+                    mangaId = mangaId,
+                    chapterId = resolvedChapterId,
+                    index = pageIndex,
+                    allowMemoryCacheOnly = true,
+                )
+            }
+        val imageBytes = withContext(Dispatchers.IO) { pageStream.use { it.readBytes() } }
+        val imageHash = sha256Hex(imageBytes)
+        val hashPrefix = imageHash.take(12)
+
+        LocalInpaintService.getCachedCleanPageBytes(resolvedChapterId, pageIndex, normLang, hashPrefix)?.let { cached ->
+            return cached to "image/jpeg"
+        }
+
+        val genAtStart = cancelGeneration.get()
+        val ocrResult =
+            OcrCacheStore.getPageCache(resolvedChapterId, pageIndex, normLang, expectedImageHash = imageHash)
+                ?: processSinglePage(
+                    mangaId = mangaId,
+                    chapterId = resolvedChapterId,
+                    pageIndex = pageIndex,
+                    ocrLang = normLang,
+                    readingMode = "WEBTOON",
+                    genAtStart = genAtStart,
+                )
+
+        if (ocrResult.bubbles.isEmpty()) {
+            return imageBytes to mimeType
+        }
+
+        val decoded =
+            withContext(Dispatchers.IO) {
+                ImageIO.read(ByteArrayInputStream(imageBytes))
+            } ?: return imageBytes to mimeType
+
+        val cleaned = LocalInpaintService.cleanPage(decoded, ocrResult.bubbles)
+        val encoded = withContext(Dispatchers.Default) { LocalInpaintService.encodeJpeg(cleaned) }
+        LocalInpaintService.putCachedCleanPageBytes(resolvedChapterId, pageIndex, normLang, hashPrefix, encoded)
+        return encoded to "image/jpeg"
+    }
 }

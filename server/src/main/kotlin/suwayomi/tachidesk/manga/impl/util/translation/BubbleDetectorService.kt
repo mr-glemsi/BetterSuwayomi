@@ -31,6 +31,7 @@ import java.nio.FloatBuffer
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Base64
+import java.util.BitSet
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
 import java.util.concurrent.atomic.AtomicInteger
@@ -229,12 +230,24 @@ object BubbleDetectorService {
                     if (isLastTile || yEnd >= origH) break
                     yStart += stepY
                 }
-                val allDetections = runDetectorOnPackedWindows(ortSession, env, image, windows)
-                Triple(applyNms(allDetections, NMS_IOU_THRESHOLD).take(MAX_BUBBLES_PER_PAGE), null, 1f)
+                val (allDetections, segWindows) = runDetectorOnPackedWindows(ortSession, env, image, windows)
+                val afterNms = applyNms(allDetections, NMS_IOU_THRESHOLD)
+                val resolved =
+                    resolveContainerAndDoubleLobeBoxes(afterNms, segWindows, origW, origH)
+                        .take(MAX_BUBBLES_PER_PAGE)
+                Triple(resolved, null, 1f)
             } else {
-                val (rawDetections, segMask) = runDetectorOnTile(ortSession, env, image, extractMask = includeMasks)
+                val (rawDetections, segMask, segBitmask) = runDetectorOnTile(ortSession, env, image, extractMask = includeMasks)
                 val scale = min(INPUT_SIZE.toFloat() / origW.toFloat(), INPUT_SIZE.toFloat() / origH.toFloat())
-                Triple(applyNms(rawDetections, NMS_IOU_THRESHOLD).take(MAX_BUBBLES_PER_PAGE), segMask, scale)
+                val afterNms = applyNms(rawDetections, NMS_IOU_THRESHOLD)
+                val resolved =
+                    if (!includeMasks && segBitmask != null) {
+                        val singleWindow = listOf(SegWindowMask(0, origH, 0f, scale, segBitmask))
+                        resolveContainerAndDoubleLobeBoxes(afterNms, singleWindow, origW, origH)
+                    } else {
+                        afterNms
+                    }.take(MAX_BUBBLES_PER_PAGE)
+                Triple(resolved, segMask, scale)
             }
 
         val refinedBoxes =
@@ -328,13 +341,19 @@ object BubbleDetectorService {
         val confidence: Float,
     )
 
-    private fun runSessionForBlkOrAll(
+    private fun runSessionForBlkAndSeg(
         ortSession: OrtSession,
         inputs: Map<String, OnnxTensor>,
-        extractMask: Boolean,
+        extractFullOutputs: Boolean,
     ): OrtSession.Result =
-        if (!extractMask && ortSession.outputNames.contains("blk")) {
-            ortSession.run(inputs, setOf("blk"))
+        if (!extractFullOutputs && ortSession.outputNames.contains("blk")) {
+            val wanted =
+                if (ortSession.outputNames.contains("seg")) {
+                    setOf("blk", "seg")
+                } else {
+                    setOf("blk")
+                }
+            ortSession.run(inputs, wanted)
         } else {
             ortSession.run(inputs)
         }
@@ -342,15 +361,16 @@ object BubbleDetectorService {
     /**
      * Packs up to 2 vertical strip windows side-by-side into a single 1024x1024 canvas
      * (separated by a 32px black gutter) and reuses scratch buffers across pairs to minimize
-     * GPU forward passes and GC pressure.
+     * GPU forward passes and GC pressure. Also captures compact 1-bit `seg` masks (~128 KB/pair)
+     * so overlapping double-lobe container detections can be cleanly separated at zero extra GPU cost.
      */
     private suspend fun runDetectorOnPackedWindows(
         ortSession: OrtSession,
         env: ai.onnxruntime.OrtEnvironment,
         image: BufferedImage,
         windows: List<TileWindow>,
-    ): List<RawBox> {
-        if (windows.isEmpty()) return emptyList()
+    ): Pair<List<RawBox>, List<SegWindowMask>> {
+        if (windows.isEmpty()) return emptyList<RawBox>() to emptyList()
         val origW = image.width
         val origH = image.height
         val gutter = 32
@@ -365,12 +385,14 @@ object BubbleDetectorService {
         val inputName = ortSession.inputNames.first()
         val tensorShape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
         val allBoxes = ArrayList<RawBox>(32)
+        val segWindows = ArrayList<SegWindowMask>(windows.size)
 
         fun mapCanvasBoxToWindow(
             cb: CanvasBox,
             win: TileWindow,
             offX: Float,
             scale: Float,
+            segWinIdx: Int,
         ): RawBox? {
             val localCx = (cb.cx - offX) / scale
             val localCy = cb.cy / scale
@@ -387,8 +409,8 @@ object BubbleDetectorService {
 
             val tileY1Norm = y1 / win.tileH.toFloat()
             val tileY2Norm = y2 / win.tileH.toFloat()
-            val touchesTop = win.yStart > 0 && tileY1Norm <= 0.025f
-            val touchesBottom = (win.yStart + win.tileH) < origH && tileY2Norm >= 0.975f
+            val touchesTop = win.yStart > 0 && tileY1Norm <= 0.04f
+            val touchesBottom = (win.yStart + win.tileH) < origH && tileY2Norm >= 0.96f
 
             val absY1 = ((win.yStart + y1) / origH.toFloat()).coerceIn(0f, 1f)
             val absY2 = ((win.yStart + y2) / origH.toFloat()).coerceIn(absY1, 1f)
@@ -399,6 +421,7 @@ object BubbleDetectorService {
                 height = (absY2 - absY1).coerceIn(0.005f, 1f),
                 confidence = cb.confidence,
                 touchesInternalEdge = touchesTop || touchesBottom,
+                segWindowIdx = segWinIdx,
             )
         }
 
@@ -472,26 +495,41 @@ object BubbleDetectorService {
                 }
             }
 
-            val canvasBoxes =
+            val (canvasBoxes, pairBitmask) =
                 OnnxRuntimeHost.inferenceSemaphore.withPermit {
                     withContext(Dispatchers.IO) {
                         OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), tensorShape).use { tensor ->
-                            runSessionForBlkOrAll(ortSession, mapOf(inputName to tensor), extractMask = false).use { results ->
-                                parseRawCanvasBoxes(results)
+                            runSessionForBlkAndSeg(ortSession, mapOf(inputName to tensor), extractFullOutputs = false).use { results ->
+                                parseRawCanvasBoxes(results) to extractSegBitmask(results)
                             }
                         }
                     }
                 }
 
+            val leftSegIdx =
+                if (pairBitmask != null) {
+                    segWindows.add(SegWindowMask(leftWin.yStart, leftWin.tileH, 0f, scale0, pairBitmask))
+                    segWindows.lastIndex
+                } else {
+                    -1
+                }
+            val rightSegIdx =
+                if (rightWin != null && pairBitmask != null) {
+                    segWindows.add(SegWindowMask(rightWin.yStart, rightWin.tileH, rightOffX.toFloat(), scale1, pairBitmask))
+                    segWindows.lastIndex
+                } else {
+                    -1
+                }
+
             for (cb in canvasBoxes) {
                 if (rightWin == null || cb.cx < splitMidX) {
-                    mapCanvasBoxToWindow(cb, leftWin, 0f, scale0)?.let(allBoxes::add)
+                    mapCanvasBoxToWindow(cb, leftWin, 0f, scale0, leftSegIdx)?.let(allBoxes::add)
                 } else {
-                    mapCanvasBoxToWindow(cb, rightWin, rightOffX.toFloat(), scale1)?.let(allBoxes::add)
+                    mapCanvasBoxToWindow(cb, rightWin, rightOffX.toFloat(), scale1, rightSegIdx)?.let(allBoxes::add)
                 }
             }
         }
-        return allBoxes
+        return allBoxes to segWindows
     }
 
     private suspend fun runDetectorOnTile(
@@ -499,7 +537,7 @@ object BubbleDetectorService {
         env: ai.onnxruntime.OrtEnvironment,
         tile: BufferedImage,
         extractMask: Boolean,
-    ): Pair<List<RawBox>, SegMaskData?> {
+    ): Triple<List<RawBox>, SegMaskData?, SegBitmask?> {
         val tileW = tile.width
         val tileH = tile.height
         val scale = min(INPUT_SIZE.toFloat() / tileW.toFloat(), INPUT_SIZE.toFloat() / tileH.toFloat())
@@ -540,10 +578,12 @@ object BubbleDetectorService {
                 val inputName = ortSession.inputNames.first()
                 val tensorShape = longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), tensorShape).use { tensor ->
-                    runSessionForBlkOrAll(ortSession, mapOf(inputName to tensor), extractMask = extractMask).use { results ->
-                        val boxes = parseBlkDetections(results, scale, tileW, tileH)
+                    runSessionForBlkAndSeg(ortSession, mapOf(inputName to tensor), extractFullOutputs = extractMask).use { results ->
                         val mask = if (extractMask) extractSegMask(results) else null
-                        boxes to mask
+                        val bitmask = if (!extractMask) extractSegBitmask(results) else null
+                        val segIdx = if (bitmask != null) 0 else -1
+                        val boxes = parseBlkDetections(results, scale, tileW, tileH, segIdx)
+                        Triple(boxes, mask, bitmask)
                     }
                 }
             }
@@ -557,6 +597,26 @@ object BubbleDetectorService {
         val height: Float,
         val confidence: Float,
         val touchesInternalEdge: Boolean = false,
+        val segWindowIdx: Int = -1,
+    )
+
+    internal class SegBitmask(
+        val bits: BitSet,
+        val width: Int,
+        val height: Int,
+    ) {
+        fun isText(
+            x: Int,
+            y: Int,
+        ): Boolean = x in 0 until width && y in 0 until height && bits.get(y * width + x)
+    }
+
+    internal data class SegWindowMask(
+        val yStart: Int,
+        val tileH: Int,
+        val offX: Float,
+        val scale: Float,
+        val bitmask: SegBitmask,
     )
 
     private data class SegMaskData(
@@ -565,6 +625,19 @@ object BubbleDetectorService {
         val height: Int,
         val threshold: Float,
     )
+
+    private fun extractSegBitmask(results: OrtSession.Result): SegBitmask? {
+        val segData = extractSegMask(results) ?: return null
+        // Slightly stricter threshold (0.25 vs 0.20) keeps crisp letter masks without leaking faint bubble outlines
+        val thr = if (segData.threshold > 2.0f) segData.threshold else 0.25f
+        val bits = BitSet(segData.data.size)
+        for (i in segData.data.indices) {
+            if (segData.data[i] >= thr) {
+                bits.set(i)
+            }
+        }
+        return SegBitmask(bits = bits, width = segData.width, height = segData.height)
+    }
 
     private fun extractSegMask(results: OrtSession.Result): SegMaskData? {
         val segTensor =
@@ -894,6 +967,7 @@ object BubbleDetectorService {
         scale: Float,
         origW: Int,
         origH: Int,
+        segWindowIdx: Int = -1,
     ): List<RawBox> {
         val raw = parseRawCanvasBoxes(results)
         val boxes = ArrayList<RawBox>(raw.size)
@@ -919,6 +993,7 @@ object BubbleDetectorService {
                     width = normW,
                     height = normH,
                     confidence = cb.confidence,
+                    segWindowIdx = segWindowIdx,
                 ),
             )
         }
@@ -970,6 +1045,294 @@ object BubbleDetectorService {
             }
         }
         return kept
+    }
+
+    /**
+     * Resolves two classes of connected/double-lobe speech bubble errors produced by `comic-text-detector`:
+     * 1. Container boxes (`cls1`) that wrap 1 or more inner text-lobe boxes (`cls0`) with low IoU (< 0.40):
+     *    - The overlapping container itself is dropped so it never steals pointer selection or garbles OCR.
+     *    - Using the pixel-level `seg` text mask (excluding all contained child boxes), any uncovered second
+     *      lobe inside the container is rescued as its own tight, non-overlapping bubble box.
+     * 2. Wide childless boxes spanning two diagonal lobes (where the detector emitted only the outer box):
+     *    - Split cleanly along strong vertical gap + horizontal center shift in the `seg` text mask while
+     *      leaving all centered single-lobe speech bubbles untouched.
+     */
+    internal fun resolveContainerAndDoubleLobeBoxes(
+        boxes: List<RawBox>,
+        segWindows: List<SegWindowMask>,
+        origW: Int,
+        origH: Int,
+    ): List<RawBox> {
+        if (boxes.isEmpty()) return emptyList()
+
+        val childIndicesPerBox = Array(boxes.size) { ArrayList<Int>() }
+        for (i in boxes.indices) {
+            val parent = boxes[i]
+            val parentArea = parent.width * parent.height
+            for (j in boxes.indices) {
+                if (i == j) continue
+                val child = boxes[j]
+                val childArea = child.width * child.height
+                if (parentArea >= childArea * 1.25f && computeContainment(child, parent) >= 0.65f) {
+                    childIndicesPerBox[i].add(j)
+                }
+            }
+        }
+
+        val keptNonParents = boxes.indices.filter { childIndicesPerBox[it].isEmpty() }.map { boxes[it] }
+        val result = ArrayList<RawBox>(boxes.size)
+
+        for (i in boxes.indices) {
+            val box = boxes[i]
+            val childIdxs = childIndicesPerBox[i]
+            val segWin = segWindows.getOrNull(box.segWindowIdx)
+
+            if (childIdxs.isNotEmpty()) {
+                val children = childIdxs.map { boxes[it] }
+                if (segWin != null) {
+                    val rescued = extractSegClustersExcluding(box, children, segWin, origW, origH)
+                    for (cand in rescued) {
+                        val conflicts =
+                            keptNonParents.any { other ->
+                                computeIoU(cand, other) > 0.30f ||
+                                    computeContainment(other, cand) > 0.45f ||
+                                    computeContainment(cand, other) > 0.45f
+                            } ||
+                                result.any { other ->
+                                    computeIoU(cand, other) > 0.30f ||
+                                        computeContainment(other, cand) > 0.45f ||
+                                        computeContainment(cand, other) > 0.45f
+                                }
+                        if (!conflicts) {
+                            result.add(cand)
+                        }
+                    }
+                } else if (children.size < 2) {
+                    // Geometric-only fallback (no seg mask available): only drop 2+-child containers
+                    result.add(box)
+                }
+            } else {
+                val split =
+                    if (segWin != null && box.width >= 0.38f) {
+                        splitDoubleLobeWithSeg(box, segWin, origW, origH)
+                    } else {
+                        null
+                    }
+                if (split != null && split.size >= 2) {
+                    result.addAll(split)
+                } else {
+                    result.add(box)
+                }
+            }
+        }
+        return result
+    }
+
+    private data class SegBand(
+        val y1: Int,
+        val y2: Int,
+        val x1: Int,
+        val x2: Int,
+        val pixels: Int,
+    )
+
+    private fun extractSegBands(
+        px1: Int,
+        py1: Int,
+        px2: Int,
+        py2: Int,
+        bitmask: SegBitmask,
+        excludedRects: List<IntArray>,
+    ): List<SegBand> {
+        val bands = ArrayList<SegBand>()
+        var inBand = false
+        var bandY1 = py1
+        var bandX1 = px2
+        var bandX2 = px1
+        var bandPixels = 0
+
+        for (y in py1 until py2) {
+            var rowMinX = px2
+            var rowMaxX = px1 - 1
+            var rowCount = 0
+            for (x in px1 until px2) {
+                if (!bitmask.isText(x, y)) continue
+                var excluded = false
+                for (r in excludedRects) {
+                    if (x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]) {
+                        excluded = true
+                        break
+                    }
+                }
+                if (excluded) continue
+                if (x < rowMinX) rowMinX = x
+                if (x > rowMaxX) rowMaxX = x
+                rowCount++
+            }
+            if (rowCount >= 2) {
+                if (!inBand) {
+                    inBand = true
+                    bandY1 = y
+                    bandX1 = rowMinX
+                    bandX2 = rowMaxX
+                    bandPixels = rowCount
+                } else {
+                    if (rowMinX < bandX1) bandX1 = rowMinX
+                    if (rowMaxX > bandX2) bandX2 = rowMaxX
+                    bandPixels += rowCount
+                }
+            } else if (inBand) {
+                inBand = false
+                if (y - bandY1 >= 2 && bandX2 >= bandX1) {
+                    bands.add(SegBand(bandY1, y, bandX1, bandX2 + 1, bandPixels))
+                }
+            }
+        }
+        if (inBand && py2 - bandY1 >= 2 && bandX2 >= bandX1) {
+            bands.add(SegBand(bandY1, py2, bandX1, bandX2 + 1, bandPixels))
+        }
+        return bands
+    }
+
+    private fun clusterSegBands(
+        bands: List<SegBand>,
+        boxSegW: Int,
+        syScale: Float,
+        minShiftRatio: Double,
+        requireShiftForGap: Boolean,
+    ): List<List<SegBand>> {
+        if (bands.isEmpty()) return emptyList()
+        val sortedHeights = bands.map { it.y2 - it.y1 }.sorted()
+        val medianH = sortedHeights[sortedHeights.size / 2].coerceAtLeast(3)
+        val gapThr = max(5, max((6f * syScale).roundToInt(), (medianH * 0.75f).roundToInt()))
+        val bigGapThr = max(14, max((20f * syScale).roundToInt(), (medianH * 2.0f).roundToInt()))
+        val denomW = boxSegW.coerceAtLeast(1).toDouble()
+
+        val clusters = ArrayList<MutableList<SegBand>>()
+        for (band in bands) {
+            val prev = clusters.lastOrNull()
+            if (prev == null) {
+                clusters.add(mutableListOf(band))
+                continue
+            }
+            val last = prev.last()
+            val vGap = band.y1 - last.y2
+            val prevAvgCx = prev.map { (it.x1 + it.x2) * 0.5 }.average()
+            val curCx = (band.x1 + band.x2) * 0.5
+            val xShiftRatio = abs(curCx - prevAvgCx) / denomW
+
+            val shouldSplit =
+                if (requireShiftForGap) {
+                    vGap >= gapThr && xShiftRatio >= minShiftRatio
+                } else {
+                    (vGap >= gapThr && xShiftRatio >= minShiftRatio) || vGap >= bigGapThr
+                }
+            if (shouldSplit) {
+                clusters.add(mutableListOf(band))
+            } else {
+                prev.add(band)
+            }
+        }
+        return clusters
+    }
+
+    private fun segClusterToRawBox(
+        cluster: List<SegBand>,
+        template: RawBox,
+        ws: SegWindowMask,
+        origW: Int,
+        origH: Int,
+    ): RawBox? {
+        val totalPixels = cluster.sumOf { it.pixels }
+        val minX = cluster.minOf { it.x1 }
+        val maxX = cluster.maxOf { it.x2 }
+        val minY = cluster.minOf { it.y1 }
+        val maxY = cluster.maxOf { it.y2 }
+        if (totalPixels < 28 || (maxX - minX) < 5 || (maxY - minY) < 4) return null
+
+        val sxScale = ws.bitmask.width.toFloat() / INPUT_SIZE.toFloat()
+        val syScale = ws.bitmask.height.toFloat() / INPUT_SIZE.toFloat()
+        val padOutX = max(4, (6f * sxScale).roundToInt())
+        val padOutY = max(4, (6f * syScale).roundToInt())
+
+        val rx1 = (((minX - padOutX) / sxScale) - ws.offX) / ws.scale
+        val rx2 = (((maxX + padOutX) / sxScale) - ws.offX) / ws.scale
+        val ry1 = ws.yStart + ((minY - padOutY) / syScale) / ws.scale
+        val ry2 = ws.yStart + ((maxY + padOutY) / syScale) / ws.scale
+
+        val cx1 = (rx1 / origW.toFloat()).coerceIn(0f, 1f)
+        val cy1 = (ry1 / origH.toFloat()).coerceIn(0f, 1f)
+        val cx2 = (rx2 / origW.toFloat()).coerceIn(cx1, 1f)
+        val cy2 = (ry2 / origH.toFloat()).coerceIn(cy1, 1f)
+        val nw = cx2 - cx1
+        val nh = cy2 - cy1
+        if (nw < 0.02f || nh < 0.002f) return null
+
+        return template.copy(x = cx1, y = cy1, width = nw, height = nh)
+    }
+
+    private fun extractSegClustersExcluding(
+        parent: RawBox,
+        children: List<RawBox>,
+        ws: SegWindowMask,
+        origW: Int,
+        origH: Int,
+    ): List<RawBox> {
+        val bm = ws.bitmask
+        val sxScale = bm.width.toFloat() / INPUT_SIZE.toFloat()
+        val syScale = bm.height.toFloat() / INPUT_SIZE.toFloat()
+
+        val px1 = ((ws.offX + parent.x * origW * ws.scale) * sxScale).roundToInt().coerceIn(0, bm.width - 1)
+        val py1 = (((parent.y * origH - ws.yStart) * ws.scale) * syScale).roundToInt().coerceIn(0, bm.height - 1)
+        val px2 = ((ws.offX + (parent.x + parent.width) * origW * ws.scale) * sxScale).roundToInt().coerceIn(px1 + 1, bm.width)
+        val py2 = ((((parent.y + parent.height) * origH - ws.yStart) * ws.scale) * syScale).roundToInt().coerceIn(py1 + 1, bm.height)
+
+        val margin = max(4, (5f * sxScale).roundToInt())
+        val excluded =
+            children.map { ch ->
+                intArrayOf(
+                    ((ws.offX + ch.x * origW * ws.scale) * sxScale).roundToInt() - margin,
+                    (((ch.y * origH - ws.yStart) * ws.scale) * syScale).roundToInt() - margin,
+                    ((ws.offX + (ch.x + ch.width) * origW * ws.scale) * sxScale).roundToInt() + margin,
+                    ((((ch.y + ch.height) * origH - ws.yStart) * ws.scale) * syScale).roundToInt() + margin,
+                )
+            }
+
+        val bands = extractSegBands(px1, py1, px2, py2, bm, excluded)
+        if (bands.isEmpty()) return emptyList()
+        val clusters = clusterSegBands(bands, px2 - px1, syScale, minShiftRatio = 0.18, requireShiftForGap = false)
+        return clusters.mapNotNull { segClusterToRawBox(it, parent, ws, origW, origH) }
+    }
+
+    private fun splitDoubleLobeWithSeg(
+        box: RawBox,
+        ws: SegWindowMask,
+        origW: Int,
+        origH: Int,
+    ): List<RawBox>? {
+        val bm = ws.bitmask
+        val sxScale = bm.width.toFloat() / INPUT_SIZE.toFloat()
+        val syScale = bm.height.toFloat() / INPUT_SIZE.toFloat()
+
+        val px1 = ((ws.offX + box.x * origW * ws.scale) * sxScale).roundToInt().coerceIn(0, bm.width - 1)
+        val py1 = (((box.y * origH - ws.yStart) * ws.scale) * syScale).roundToInt().coerceIn(0, bm.height - 1)
+        val px2 = ((ws.offX + (box.x + box.width) * origW * ws.scale) * sxScale).roundToInt().coerceIn(px1 + 1, bm.width)
+        val py2 = ((((box.y + box.height) * origH - ws.yStart) * ws.scale) * syScale).roundToInt().coerceIn(py1 + 1, bm.height)
+
+        val bands = extractSegBands(px1, py1, px2, py2, bm, emptyList())
+        if (bands.size < 2) return null
+        val clusters = clusterSegBands(bands, px2 - px1, syScale, minShiftRatio = 0.20, requireShiftForGap = true)
+        if (clusters.size !in 2..3) return null
+
+        val subBoxes = clusters.mapNotNull { segClusterToRawBox(it, box, ws, origW, origH) }
+        if (subBoxes.size != clusters.size) return null
+        // Verify resulting lobes are genuinely separated (avoid splitting slanted/curved single bubbles)
+        for (a in subBoxes.indices) {
+            for (b in (a + 1) until subBoxes.size) {
+                if (computeIoU(subBoxes[a], subBoxes[b]) > 0.15f) return null
+            }
+        }
+        return subBoxes
     }
 
     private fun computeContainment(

@@ -18,6 +18,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import suwayomi.tachidesk.manga.impl.util.translation.BubbleDetectorService
+import suwayomi.tachidesk.manga.impl.util.translation.LocalInpaintService
 import suwayomi.tachidesk.manga.impl.util.translation.LocalOcrService
 import suwayomi.tachidesk.manga.impl.util.translation.OcrBatchRequest
 import suwayomi.tachidesk.manga.impl.util.translation.OcrCacheStore
@@ -87,10 +88,13 @@ object OcrController {
     val getModels =
         handler(
             documentWith = {
-                withOperation { summary("Get local OCR and bubble detector model statuses") }
+                withOperation { summary("Get local OCR, bubble detector, and background cleaner model statuses") }
             },
             behaviorOf = { ctx ->
-                val models = BubbleDetectorService.getModelStatuses() + LocalOcrService.getModelStatuses()
+                val models =
+                    BubbleDetectorService.getModelStatuses() +
+                        LocalOcrService.getModelStatuses() +
+                        LocalInpaintService.getModelStatuses()
                 ctx.contentType("application/json").result(json.encodeToString(models))
             },
             withResults = {},
@@ -100,17 +104,17 @@ object OcrController {
         handler(
             pathParam<String>("modelId"),
             documentWith = {
-                withOperation { summary("Download a local OCR or bubble detector model") }
+                withOperation { summary("Download a local OCR, bubble detector, or background cleaner model") }
             },
             behaviorOf = { ctx, modelId ->
                 ctx.future {
                     scope.future {
                         try {
                             val status =
-                                if (LocalOcrService.supportsModelId(modelId)) {
-                                    LocalOcrService.downloadModel(modelId)
-                                } else {
-                                    BubbleDetectorService.downloadModel(modelId)
+                                when {
+                                    LocalOcrService.supportsModelId(modelId) -> LocalOcrService.downloadModel(modelId)
+                                    LocalInpaintService.supportsModelId(modelId) -> LocalInpaintService.downloadModel(modelId)
+                                    else -> BubbleDetectorService.downloadModel(modelId)
                                 }
                             ctx.contentType("application/json").result(json.encodeToString(status))
                         } catch (e: Exception) {
@@ -126,21 +130,62 @@ object OcrController {
         handler(
             pathParam<String>("modelId"),
             documentWith = {
-                withOperation { summary("Delete a local OCR or bubble detector model") }
+                withOperation { summary("Delete a local OCR, bubble detector, or background cleaner model") }
             },
             behaviorOf = { ctx, modelId ->
                 ctx.future {
                     scope.future {
                         try {
                             val status =
-                                if (LocalOcrService.supportsModelId(modelId)) {
-                                    LocalOcrService.deleteModel(modelId)
-                                } else {
-                                    BubbleDetectorService.deleteModel(modelId)
+                                when {
+                                    LocalOcrService.supportsModelId(modelId) -> LocalOcrService.deleteModel(modelId)
+                                    LocalInpaintService.supportsModelId(modelId) -> LocalInpaintService.deleteModel(modelId)
+                                    else -> BubbleDetectorService.deleteModel(modelId)
                                 }
                             ctx.contentType("application/json").result(json.encodeToString(status))
                         } catch (e: Exception) {
                             writeJsonError(ctx, HttpStatus.INTERNAL_SERVER_ERROR, e.message ?: "Delete failed")
+                        }
+                    }
+                }
+            },
+            withResults = {},
+        )
+
+    val cleanPage =
+        handler(
+            documentWith = {
+                withOperation {
+                    summary("Return a text-erased page image for clean browser-translated overlay rendering")
+                }
+            },
+            behaviorOf = { ctx ->
+                val mangaId = ctx.queryParam("mangaId")?.toIntOrNull()
+                val chapterId = ctx.queryParam("chapterId")?.toIntOrNull()
+                val chapterIndex = ctx.queryParam("chapterIndex")?.toIntOrNull()
+                val pageIndex = ctx.queryParam("pageIndex")?.toIntOrNull()
+                val ocrLang = ctx.queryParam("ocrLang").orEmpty().ifBlank { "en" }
+                if (mangaId == null || pageIndex == null || (chapterId == null && chapterIndex == null)) {
+                    writeJsonError(ctx, HttpStatus.BAD_REQUEST, "mangaId, pageIndex, and chapterId or chapterIndex are required")
+                    return@handler
+                }
+                ctx.future {
+                    scope.future {
+                        try {
+                            val (bytes, mime) =
+                                SelectableOcrService.getCleanPageImage(
+                                    mangaId = mangaId,
+                                    chapterId = chapterId,
+                                    chapterIndex = chapterIndex,
+                                    pageIndex = pageIndex,
+                                    ocrLang = ocrLang,
+                                )
+                            ctx.header("Cache-Control", "private, max-age=3600")
+                            ctx.contentType(mime).result(bytes)
+                        } catch (_: CancellationException) {
+                            writeJsonError(ctx, HttpStatus.SERVICE_UNAVAILABLE, "Clean page job cancelled")
+                        } catch (e: Exception) {
+                            writeJsonError(ctx, HttpStatus.INTERNAL_SERVER_ERROR, e.message ?: "Failed to clean page")
                         }
                     }
                 }
@@ -156,6 +201,7 @@ object OcrController {
             },
             behaviorOf = { ctx, chapterId ->
                 val deleted = OcrCacheStore.deleteChapterCache(chapterId)
+                LocalInpaintService.deleteChapterCleanCache(chapterId)
                 ctx.contentType("application/json").result("""{"deleted":$deleted}""")
             },
             withResults = {},
@@ -168,6 +214,7 @@ object OcrController {
             },
             behaviorOf = { ctx ->
                 val deleted = OcrCacheStore.clearAllCache()
+                LocalInpaintService.clearDiskCache()
                 ctx.contentType("application/json").result("""{"deleted":$deleted}""")
             },
             withResults = {},

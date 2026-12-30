@@ -59,6 +59,14 @@ data class OcrBubble(
     val isDarkBg: Boolean = false,
     /** Clockwise rotation angle in degrees when the speech bubble text is tilted. */
     val angle: Float = 0f,
+    /** Estimated CSS font weight (400=regular document text, 600-800=bold comic lettering). */
+    val fontWeight: Int = 700,
+    /** Estimated text alignment inside the bubble ("left" or "center"). */
+    val textAlign: String = "center",
+    /** Median original text line height normalized to full page height (0 if unknown). */
+    val lineHeightRatio: Float = 0f,
+    /** True when the region contains textured/stamped/artwork background needing LaMa inpainting. */
+    val hasComplexBg: Boolean = false,
 )
 
 @Serializable

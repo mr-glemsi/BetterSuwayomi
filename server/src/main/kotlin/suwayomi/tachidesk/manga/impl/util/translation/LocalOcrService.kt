@@ -345,12 +345,37 @@ object LocalOcrService {
         val outBubbles = ArrayList<OcrBubble>(bubbles.size)
 
         val allPlans = ArrayList<BubbleSlicePlan>(bubbles.size)
-        for (bubble in bubbles) {
+        for ((bubbleIdx, bubble) in bubbles.withIndex()) {
             val rawX1 = (bubble.x * image.width).roundToInt().coerceIn(0, image.width - 1)
             val rawY1 = (bubble.y * image.height).roundToInt().coerceIn(0, image.height - 1)
             val rawX2 = ((bubble.x + bubble.width) * image.width).roundToInt().coerceIn(rawX1 + 1, image.width)
             val rawY2 = ((bubble.y + bubble.height) * image.height).roundToInt().coerceIn(rawY1 + 1, image.height)
-            val (x1, y1, x2, y2) =
+            // Prevent vertical clip-expansion from intruding into a horizontally overlapping neighboring bubble
+            var minAllowedY1 = 0
+            var maxAllowedY2 = image.height
+            for ((otherIdx, other) in bubbles.withIndex()) {
+                if (otherIdx == bubbleIdx) continue
+                val ox1 = (other.x * image.width).roundToInt()
+                val ox2 = ((other.x + other.width) * image.width).roundToInt()
+                val xOverlap = min(rawX2, ox2) - max(rawX1, ox1)
+                val minW = min(rawX2 - rawX1, ox2 - ox1).coerceAtLeast(1)
+                if (xOverlap < minW * 0.20f) continue
+                val oy1 = (other.y * image.height).roundToInt()
+                val oy2 = ((other.y + other.height) * image.height).roundToInt()
+                if (oy1 < rawY1 && oy2 >= rawY1 - 6) {
+                    // Neighbor starts above and already meets/overlaps our top edge: forbid expanding upward into it
+                    minAllowedY1 = max(minAllowedY1, rawY1)
+                } else if (oy2 <= rawY1 + 6) {
+                    minAllowedY1 = max(minAllowedY1, oy2)
+                }
+                if (oy2 > rawY2 && oy1 <= rawY2 + 6) {
+                    // Neighbor ends below and already meets/overlaps our bottom edge: forbid expanding downward into it
+                    maxAllowedY2 = min(maxAllowedY2, rawY2)
+                } else if (oy1 >= rawY2 - 6) {
+                    maxAllowedY2 = min(maxAllowedY2, oy1)
+                }
+            }
+            val expanded =
                 expandClippedTextCrop(
                     image = image,
                     x1 = rawX1,
@@ -359,6 +384,10 @@ object LocalOcrService {
                     y2 = rawY2,
                     isDarkBg = bubble.isDarkBg,
                 )
+            val x1 = expanded.x1
+            val y1 = expanded.y1.coerceAtLeast(minAllowedY1).coerceAtMost(rawY1)
+            val x2 = expanded.x2
+            val y2 = expanded.y2.coerceAtMost(maxAllowedY2).coerceAtLeast(rawY2)
             val crop = image.getSubimage(x1, y1, x2 - x1, y2 - y1)
             val plan =
                 planBubbleSlices(
@@ -370,6 +399,7 @@ object LocalOcrService {
                     pageHeight = image.height,
                     isDarkBg = bubble.isDarkBg,
                     bgColorHex = bubble.bgColorHex,
+                    textColorHex = bubble.textColorHex,
                 ).copy(
                     expandedX = x1.toFloat() / image.width.coerceAtLeast(1),
                     expandedY = y1.toFloat() / image.height.coerceAtLeast(1),
@@ -382,18 +412,11 @@ object LocalOcrService {
         val flatSlices = allPlans.flatMap { it.slices }
         if (flatSlices.isEmpty()) return emptyList<OcrBubble>() to modelId
 
-        val recognizedTexts = arrayOfNulls<String>(flatSlices.size)
-        // Sort indices by aspect ratio so padded widths inside each batch are tightly matched
-        val sortedIndices =
-            flatSlices.indices.sortedBy { idx ->
-                val img = flatSlices[idx].image
-                img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
-            }
-        val batchSize = 8
-        var offset = 0
-        while (offset < sortedIndices.size) {
-            val end = min(sortedIndices.size, offset + batchSize)
-            val chunkIndices = sortedIndices.subList(offset, end)
+        val recognizedLinesRaw = arrayOfNulls<DecodedLine>(flatSlices.size)
+        // Group slices into aspect-ratio-tight batches (max 1.65x width spread) so PP-OCRv5 SVTR
+        // never attends across excessive right-side padding and hallucinates tail characters on short lines.
+        val batchChunks = chunkLineIndicesByAspectRatio(flatSlices.map { it.image }, maxBatchSize = 8)
+        for (chunkIndices in batchChunks) {
             val chunkImages = chunkIndices.map { flatSlices[it].image }
             // Prepare resized float tensors on CPU outside the GPU semaphore so concurrent pages pipeline smoothly
             val prepared =
@@ -409,20 +432,19 @@ object LocalOcrService {
                 }
             if (batchResults != null && batchResults.size == chunkIndices.size) {
                 for (i in chunkIndices.indices) {
-                    recognizedTexts[chunkIndices[i]] = batchResults[i]
+                    recognizedLinesRaw[chunkIndices[i]] = batchResults[i]
                 }
             } else {
                 OnnxRuntimeHost.inferenceSemaphore.withPermit {
                     withContext(Dispatchers.IO) {
                         for (idx in chunkIndices) {
-                            recognizedTexts[idx] =
+                            recognizedLinesRaw[idx] =
                                 runCatching { recognizeSingleLine(env, loaded.session, loaded.dict, flatSlices[idx].image) }
                                     .getOrNull()
                         }
                     }
                 }
             }
-            offset = end
         }
 
         val invW = 1f / image.width.coerceAtLeast(1)
@@ -432,7 +454,9 @@ object LocalOcrService {
             val bubble = bubbles[bubbleIdx]
             val kept = ArrayList<Pair<LineSlice, String>>(plan.slices.size)
             for (slice in plan.slices) {
-                val txt = recognizedTexts[cursor++]?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val decoded = recognizedLinesRaw[cursor++] ?: continue
+                if (!isRecognizedLineReliable(decoded)) continue
+                val txt = decoded.text.trim().takeIf { it.isNotEmpty() } ?: continue
                 kept.add(slice to txt)
             }
             if (kept.isEmpty()) continue
@@ -480,6 +504,7 @@ object LocalOcrService {
                 val outY = if (plan.expandedH > 0f) min(bubble.y, plan.expandedY) else bubble.y
                 val outX2 = if (plan.expandedW > 0f) max(bubble.x + bubble.width, plan.expandedX + plan.expandedW) else bubble.x + bubble.width
                 val outY2 = if (plan.expandedH > 0f) max(bubble.y + bubble.height, plan.expandedY + plan.expandedH) else bubble.y + bubble.height
+                val typo = estimateBubbleTypography(kept, recognizedLines, bubble)
                 outBubbles.add(
                     OcrBubble(
                         id = bubble.id,
@@ -493,17 +518,287 @@ object LocalOcrService {
                         textColorHex = bubble.textColorHex,
                         isDarkBg = bubble.isDarkBg,
                         angle = angleDeg,
+                        fontWeight = typo.fontWeight,
+                        textAlign = typo.textAlign,
+                        lineHeightRatio = typo.lineHeightRatio,
+                        hasComplexBg = typo.hasComplexBg,
                     ),
                 )
             }
         }
-        return outBubbles to modelId
+        return dedupeOverlappingOcrBubbles(outBubbles) to modelId
+    }
+
+    private data class BubbleTypography(
+        val fontWeight: Int,
+        val textAlign: String,
+        val lineHeightRatio: Float,
+        val hasComplexBg: Boolean,
+    )
+
+    private fun estimateBubbleTypography(
+        kept: List<Pair<LineSlice, String>>,
+        lines: List<OcrLine>,
+        bubble: DetectedBubble,
+    ): BubbleTypography {
+        val sortedHeights = lines.map { it.height }.sorted()
+        val medianLineH = if (sortedHeights.isNotEmpty()) sortedHeights[sortedHeights.size / 2] else 0f
+
+        // Alignment: detect left-aligned document/letter blocks vs centered comic dialogue
+        val textAlign =
+            if (kept.size >= 2) {
+                val widths = kept.map { it.first.localW }
+                val maxW = widths.maxOrNull() ?: 1f
+                val minW = widths.minOrNull() ?: maxW
+                if (maxW - minW >= maxW * 0.16f) {
+                    val lefts = kept.map { it.first.localX }
+                    val centers = kept.map { it.first.localX + it.first.localW * 0.5f }
+                    val leftSpread = (lefts.maxOrNull() ?: 0f) - (lefts.minOrNull() ?: 0f)
+                    val centerSpread = (centers.maxOrNull() ?: 0f) - (centers.minOrNull() ?: 0f)
+                    val medianLocalH = kept.map { it.first.localH }.sorted()[kept.size / 2].coerceAtLeast(10f)
+                    if (leftSpread <= centerSpread * 0.45f && leftSpread <= medianLocalH * 0.9f) {
+                        "left"
+                    } else {
+                        "center"
+                    }
+                } else {
+                    "center"
+                }
+            } else {
+                "center"
+            }
+
+        val bgLumValues = ArrayList<Int>(256)
+        val strokeRatios = ArrayList<Float>(64)
+        var totalBgPixels = 0
+        var midTonePixels = 0
+        var anyComplexLine = false
+        val lumThr = if (bubble.isDarkBg) 130 else 145
+        for ((slice, _) in kept) {
+            val img = slice.image
+            val sw = img.width
+            val sh = img.height
+            if (sw < 6 || sh < 8) continue
+            val px = IntArray(sw * sh)
+            img.getRGB(0, 0, sw, sh, px, 0, sw)
+            val lums = IntArray(sw * sh)
+            val inkMask = BooleanArray(sw * sh)
+            var minInkY = sh
+            var maxInkY = -1
+            for (y in 0 until sh) {
+                val rowOff = y * sw
+                for (x in 0 until sw) {
+                    val rgb = px[rowOff + x]
+                    val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                    lums[rowOff + x] = lum
+                    val isInk = if (bubble.isDarkBg) lum > lumThr else lum < lumThr
+                    if (isInk) {
+                        inkMask[rowOff + x] = true
+                        if (y < minInkY) minInkY = y
+                        if (y > maxInkY) maxInkY = y
+                    }
+                }
+            }
+            val inkH = (if (maxInkY >= minInkY) (maxInkY - minInkY + 1) else sh).coerceAtLeast(8)
+            val sampleStep = max(1, (sw * sh) / 600)
+            var lineBgPixels = 0
+            var lineMidTonePixels = 0
+            for (y in 0 until sh) {
+                val rowOff = y * sw
+                var run = 0
+                for (x in 0 until sw) {
+                    if (inkMask[rowOff + x]) {
+                        run++
+                    } else {
+                        if (run in 1..(inkH / 2)) {
+                            strokeRatios.add(run.toFloat() / inkH.toFloat())
+                        }
+                        run = 0
+                        // Exclude 2px anti-aliasing halo around strokes so clean flat bubbles never look textured
+                        var nearInk = false
+                        val nyMin = max(0, y - 1)
+                        val nyMax = min(sh - 1, y + 1)
+                        val nxMin = max(0, x - 2)
+                        val nxMax = min(sw - 1, x + 2)
+                        outer@ for (ny in nyMin..nyMax) {
+                            val nOff = ny * sw
+                            for (nx in nxMin..nxMax) {
+                                if (inkMask[nOff + nx]) {
+                                    nearInk = true
+                                    break@outer
+                                }
+                            }
+                        }
+                        if (!nearInk) {
+                            val lum = lums[rowOff + x]
+                            totalBgPixels++
+                            lineBgPixels++
+                            val isMidTone = if (!bubble.isDarkBg) lum in 150..228 else lum in 28..105
+                            if (isMidTone) {
+                                midTonePixels++
+                                lineMidTonePixels++
+                            }
+                            if ((rowOff + x) % sampleStep == 0) {
+                                bgLumValues.add(lum)
+                            }
+                        }
+                    }
+                }
+                if (run in 1..(inkH / 2)) {
+                    strokeRatios.add(run.toFloat() / inkH.toFloat())
+                }
+            }
+            if (lineBgPixels >= 60 && lineMidTonePixels.toFloat() / lineBgPixels.toFloat() >= 0.06f) {
+                anyComplexLine = true
+            }
+        }
+
+        val fontWeight =
+            if (strokeRatios.size >= 8) {
+                strokeRatios.sort()
+                // Use 75th percentile stroke-to-cap-height ratio so thin tips do not pull bold lettering down
+                val p75Ratio = strokeRatios[(strokeRatios.size * 3) / 4]
+                when {
+                    p75Ratio < 0.105f -> 400
+                    p75Ratio < 0.135f -> 600
+                    p75Ratio < 0.21f -> 700
+                    else -> 800
+                }
+            } else {
+                700
+            }
+
+        var bgStdDev = 0f
+        if (bgLumValues.size >= 12) {
+            val mean = bgLumValues.average()
+            var sq = 0.0
+            for (v in bgLumValues) {
+                val d = v - mean
+                sq += d * d
+            }
+            bgStdDev = kotlin.math.sqrt(sq / bgLumValues.size).toFloat()
+        }
+        val midToneFrac = if (totalBgPixels > 0) midTonePixels.toFloat() / totalBgPixels.toFloat() else 0f
+        val hasComplexBg = anyComplexLine || midToneFrac >= 0.045f || bgStdDev >= 14f
+
+        return BubbleTypography(
+            fontWeight = fontWeight,
+            textAlign = textAlign,
+            lineHeightRatio = medianLineH,
+            hasComplexBg = hasComplexBg,
+        )
+    }
+
+    /**
+     * Drops:
+     * 1. Duplicate fragment bubbles (e.g. a single tile-edge line such as "PALACE." or "LATE AT NIGHT.")
+     *    whose recognized text lines all overlap the lines of a larger bubble covering the full dialogue.
+     * 2. Individual boundary lines accidentally pulled from a neighboring tilted bubble (e.g. "ACCEPIA"
+     *    leaked from "[ACCEPTANCE LETTER]" above it).
+     */
+    internal fun dedupeOverlappingOcrBubbles(bubbles: List<OcrBubble>): List<OcrBubble> {
+        if (bubbles.size <= 1) return bubbles
+
+        fun lineContainment(
+            small: OcrLine,
+            big: OcrLine,
+        ): Float {
+            val sArea = small.width * small.height
+            if (sArea <= 0f) return 0f
+            val ix = min(small.x + small.width, big.x + big.width) - max(small.x, big.x)
+            val iy = min(small.y + small.height, big.y + big.height) - max(small.y, big.y)
+            if (ix <= 0f || iy <= 0f) return 0f
+            return (ix * iy) / sArea
+        }
+
+        // Pass 1: drop whole duplicate fragment bubbles
+        val dropped = BooleanArray(bubbles.size)
+        for (i in bubbles.indices) {
+            val small = bubbles[i]
+            if (small.lines.isEmpty()) continue
+            val smallArea = small.width * small.height
+            for (j in bubbles.indices) {
+                if (i == j || dropped[j]) continue
+                val big = bubbles[j]
+                if (big.lines.isEmpty()) continue
+                val bigArea = big.width * big.height
+                val bigIsRicher =
+                    big.text.length > small.text.length ||
+                        (big.text.length == small.text.length && (bigArea > smallArea || (bigArea == smallArea && j < i)))
+                if (!bigIsRicher) continue
+
+                var matched = 0
+                for (sl in small.lines) {
+                    val covered = big.lines.any { bl -> lineContainment(sl, bl) >= 0.50f }
+                    if (covered) matched++
+                }
+                if (matched == small.lines.size || (small.lines.size >= 3 && matched * 5 >= small.lines.size * 4)) {
+                    dropped[i] = true
+                    break
+                }
+            }
+        }
+        val stage1 = bubbles.filterIndexed { idx, _ -> !dropped[idx] }
+
+        // Pass 2: trim single leaked first/last boundary lines that overlap a richer line in a neighbor bubble
+        val trimmed =
+            stage1.mapIndexedNotNull { i, cur ->
+                if (cur.lines.size < 2) return@mapIndexedNotNull cur
+                val keptLines =
+                    cur.lines.filterIndexed { lineIdx, ln ->
+                        val isBoundaryLine = lineIdx == 0 || lineIdx == cur.lines.lastIndex
+                        if (!isBoundaryLine) return@filterIndexed true
+                        val stolenFromNeighbor =
+                            stage1.indices.any { j ->
+                                if (j == i) return@any false
+                                val other = stage1[j]
+                                other.lines.any { oln ->
+                                    val ov = lineContainment(ln, oln)
+                                    ov >= 0.35f && oln.text.length > ln.text.length
+                                }
+                            }
+                        !stolenFromNeighbor
+                    }
+                if (keptLines.isEmpty()) {
+                    null
+                } else if (keptLines.size == cur.lines.size) {
+                    cur
+                } else {
+                    val minX = keptLines.minOf { it.x }
+                    val minY = keptLines.minOf { it.y }
+                    val maxX = keptLines.maxOf { it.x + it.width }
+                    val maxY = keptLines.maxOf { it.y + it.height }
+                    cur.copy(
+                        x = minX,
+                        y = minY,
+                        width = maxX - minX,
+                        height = maxY - minY,
+                        text = keptLines.joinToString(" ") { it.text }.trim(),
+                        lines = keptLines,
+                    )
+                }
+            }
+        return trimmed.mapIndexed { idx, b -> b.copy(id = idx + 1) }
     }
 
     /**
      * Estimates skew angle via ink projection profile sharpness, deskewing tilted bubbles
      * before slicing so diagonal comic lettering splits into clean horizontal lines for PP-OCR.
      */
+    internal fun computeAdaptiveInkThreshold(
+        isDarkBg: Boolean,
+        bgColorHex: String = "#FFFFFF",
+        textColorHex: String = "#111111",
+    ): Int {
+        if (!isDarkBg) return 145
+        val bg = runCatching { Color.decode(bgColorHex) }.getOrElse { Color.BLACK }
+        val txt = runCatching { Color.decode(textColorHex) }.getOrElse { Color.WHITE }
+        val bgLum = (bg.red * 3 + bg.green * 6 + bg.blue) / 10
+        val txtLum = (txt.red * 3 + txt.green * 6 + txt.blue) / 10
+        if (txtLum - bgLum < 50) return 130
+        return ((bgLum * 0.44f) + (txtLum * 0.56f)).roundToInt().coerceIn(130, 185)
+    }
+
     internal fun planBubbleSlices(
         bubbleId: Int,
         crop: BufferedImage,
@@ -513,23 +808,28 @@ object LocalOcrService {
         pageHeight: Int,
         isDarkBg: Boolean = false,
         bgColorHex: String = "#FFFFFF",
+        textColorHex: String = if (isDarkBg) "#FFFFFF" else "#111111",
     ): BubbleSlicePlan {
-        val cropCenterX = cropOriginX + crop.width * 0.5f
-        val cropCenterY = cropOriginY + crop.height * 0.5f
-        val zeroSlices = sliceHorizontalTextLines(crop, cropOriginX, cropOriginY, pageWidth, pageHeight, isDarkBg)
+        val adaptiveThr = computeAdaptiveInkThreshold(isDarkBg, bgColorHex, textColorHex)
+        val workCrop = stripHorizontalBorderRows(crop, bgColorHex, isDarkBg)
+        val cropCenterX = cropOriginX + workCrop.width * 0.5f
+        val cropCenterY = cropOriginY + workCrop.height * 0.5f
+        val zeroSlices = sliceHorizontalTextLines(workCrop, cropOriginX, cropOriginY, pageWidth, pageHeight, isDarkBg, bgColorHex, textColorHex)
 
-        if (crop.width < 28 || crop.height < 24) {
+        if (workCrop.width < 28 || workCrop.height < 24) {
             return BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
         }
 
-        val rawSkew = estimateSkewAngleDeg(crop, isDarkBg)
-        // If standard ink threshold still left a tall merged block (e.g. tilted + motion-blurred shout text),
-        // also check skew on stricter core-ink pixels so gray motion-blur halos cannot flatten the angle profile.
+        val rawSkew = estimateSkewAngleDeg(workCrop, isDarkBg, adaptiveThr)
+        // If standard ink threshold still left a tall merged block (e.g. tilted + motion-blurred shout text
+        // or tilted lettering over a gray paper stamp), also check skew on stricter core-ink pixels so gray
+        // halos/stamps cannot flatten the angle profile.
         val hasTallMerged = zeroSlices.any { it.localH >= 48f && (it.localW / it.localH) < 6.0f }
+        val rawRejected = abs(rawSkew.angleDeg) < 3.0f || rawSkew.zeroScore <= 0f || rawSkew.bestScore < rawSkew.zeroScore * 1.15f
         val skew =
-            if (hasTallMerged && abs(rawSkew.angleDeg) < 3.0f) {
-                val coreThr = if (isDarkBg) 175 else 95
-                val coreSkew = estimateSkewAngleDeg(crop, isDarkBg, coreThr)
+            if (hasTallMerged && rawRejected) {
+                val coreThr = if (isDarkBg) max(175, adaptiveThr + 20).coerceAtMost(215) else 95
+                val coreSkew = estimateSkewAngleDeg(workCrop, isDarkBg, coreThr)
                 if (abs(coreSkew.angleDeg) >= 3.0f && coreSkew.zeroScore > 0f && coreSkew.bestScore >= coreSkew.zeroScore * 1.15f) {
                     coreSkew
                 } else {
@@ -542,7 +842,7 @@ object LocalOcrService {
             return BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
         }
 
-        val rotImg = rotateCropForDeskew(crop, skew.angleDeg, bgColorHex, isDarkBg)
+        val rotImg = rotateCropForDeskew(workCrop, skew.angleDeg, bgColorHex, isDarkBg)
         val rotSlices =
             sliceCropIntoLocalLines(
                 crop = rotImg,
@@ -551,6 +851,7 @@ object LocalOcrService {
                 pageWidth = pageWidth,
                 pageHeight = pageHeight,
                 isDarkBg = isDarkBg,
+                defaultLumThreshold = adaptiveThr,
             )
 
         val zeroAvgH = zeroSlices.map { it.localH }.average()
@@ -569,6 +870,94 @@ object LocalOcrService {
         }
     }
 
+    /**
+     * Identifies thin horizontal panel/frame border rules near the top or bottom edge of a crop
+     * (single unbroken ink bar spanning >= 58% of width, <= 10px thick) without touching real
+     * text lines or thick synthetic blocks.
+     */
+    private fun detectHorizontalBorderRows(
+        pixels: IntArray,
+        stride: Int,
+        regX: Int,
+        regY: Int,
+        regW: Int,
+        regH: Int,
+        lumThreshold: Int,
+        isDarkBg: Boolean,
+    ): BooleanArray {
+        val isBorder = BooleanArray(regH)
+        if (regW < 80 || regH < 24) return isBorder
+        val minContig = (regW * 0.58f).roundToInt()
+        val candidate = BooleanArray(regH)
+        for (ry in 0 until regH) {
+            val rowOff = (regY + ry) * stride + regX
+            var cur = 0
+            var maxRun = 0
+            for (rx in 0 until regW) {
+                val rgb = pixels[rowOff + rx]
+                val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                val isInk = if (isDarkBg) lum > lumThreshold else lum < lumThreshold
+                if (isInk) {
+                    cur++
+                    if (cur > maxRun) maxRun = cur
+                } else {
+                    cur = 0
+                }
+            }
+            if (maxRun >= minContig) {
+                candidate[ry] = true
+            }
+        }
+        val edgeZone = max(12, (regH * 0.18f).roundToInt())
+        var ry = 0
+        while (ry < regH) {
+            if (!candidate[ry]) {
+                ry++
+                continue
+            }
+            val start = ry
+            while (ry < regH && candidate[ry]) ry++
+            val end = ry - 1
+            val thickness = end - start + 1
+            val nearEdge = start <= edgeZone || end >= regH - 1 - edgeZone
+            if (thickness <= 10 && nearEdge) {
+                for (y in start..end) {
+                    isBorder[y] = true
+                }
+            }
+        }
+        return isBorder
+    }
+
+    private fun stripHorizontalBorderRows(
+        crop: BufferedImage,
+        bgColorHex: String,
+        isDarkBg: Boolean,
+    ): BufferedImage {
+        val w = crop.width
+        val h = crop.height
+        if (w < 80 || h < 24) return crop
+        val pixels = IntArray(w * h)
+        crop.getRGB(0, 0, w, h, pixels, 0, w)
+        val lumThreshold = if (isDarkBg) 130 else 145
+        val isBorder = detectHorizontalBorderRows(pixels, w, 0, 0, w, h, lumThreshold, isDarkBg)
+        if (!isBorder.any { it }) return crop
+
+        val bgRgb =
+            runCatching { Color.decode(bgColorHex).rgb }
+                .getOrElse { if (isDarkBg) Color.BLACK.rgb else Color.WHITE.rgb }
+        for (y in 0 until h) {
+            if (!isBorder[y]) continue
+            val rowOff = y * w
+            for (x in 0 until w) {
+                pixels[rowOff + x] = bgRgb
+            }
+        }
+        val cleaned = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        cleaned.setRGB(0, 0, w, h, pixels, 0, w)
+        return cleaned
+    }
+
     private fun estimateSkewAngleDeg(
         crop: BufferedImage,
         isDarkBg: Boolean,
@@ -580,8 +969,10 @@ object LocalOcrService {
         crop.getRGB(0, 0, w, h, pixels, 0, w)
 
         val margin = if (w > 10 && h > 10) 1 else 0
+        val isBorderRow = detectHorizontalBorderRows(pixels, w, 0, 0, w, h, lumThreshold, isDarkBg)
         var totalInk = 0
         for (y in margin until (h - margin)) {
+            if (isBorderRow[y]) continue
             val rowOff = y * w
             for (x in margin until (w - margin)) {
                 val rgb = pixels[rowOff + x]
@@ -602,6 +993,7 @@ object LocalOcrService {
         var count = 0
         var seen = 0
         for (y in margin until (h - margin)) {
+            if (isBorderRow[y]) continue
             val rowOff = y * w
             for (x in margin until (w - margin)) {
                 val rgb = pixels[rowOff + x]
@@ -715,6 +1107,8 @@ object LocalOcrService {
         pageWidth: Int,
         pageHeight: Int,
         isDarkBg: Boolean = false,
+        bgColorHex: String = if (isDarkBg) "#000000" else "#FFFFFF",
+        textColorHex: String = if (isDarkBg) "#FFFFFF" else "#111111",
     ): List<LineSlice> =
         sliceCropIntoLocalLines(
             crop = crop,
@@ -723,6 +1117,7 @@ object LocalOcrService {
             pageWidth = pageWidth,
             pageHeight = pageHeight,
             isDarkBg = isDarkBg,
+            defaultLumThreshold = computeAdaptiveInkThreshold(isDarkBg, bgColorHex, textColorHex),
         )
 
     private fun sliceCropIntoLocalLines(
@@ -732,6 +1127,7 @@ object LocalOcrService {
         pageWidth: Int,
         pageHeight: Int,
         isDarkBg: Boolean = false,
+        defaultLumThreshold: Int = if (isDarkBg) 130 else 145,
     ): List<LineSlice> {
         val w = crop.width
         val h = crop.height
@@ -801,12 +1197,13 @@ object LocalOcrService {
             }
 
             val rowThreshold = max(2, (regW * 0.015f).roundToInt())
+            val isBorderRow = detectHorizontalBorderRows(cropPixels, w, regX, regY, regW, regH, lumThreshold, isDarkBg)
             val rawRanges = ArrayList<IntRange>()
             var inLine = false
             var startY = 0
 
             for (ry in 0 until regH) {
-                val hasInk = rowInkCounts[ry] >= rowThreshold
+                val hasInk = !isBorderRow[ry] && rowInkCounts[ry] >= rowThreshold
                 if (hasInk && !inLine) {
                     inLine = true
                     startY = ry
@@ -837,15 +1234,91 @@ object LocalOcrService {
 
             val out = ArrayList<LineSlice>(mergedRanges.size)
             for (range in mergedRanges) {
-                val sY = max(0, regY + range.first - 3)
-                val eY = min(h, regY + range.last + 4)
+                val bandStart = range.first.coerceIn(0, regH - 1)
+                val bandEnd = range.last.coerceIn(bandStart, regH - 1)
+                val bandH = (bandEnd - bandStart + 1).coerceAtLeast(1)
+                val sY = max(0, regY + bandStart - 3)
+                val eY = min(h, regY + bandEnd + 4)
                 if (eY - sY < 10) continue
+
                 var minX = regW
                 var maxX = -1
-                for (ry in range.first..range.last.coerceAtMost(regH - 1)) {
+                for (ry in bandStart..bandEnd) {
                     if (rowMinX[ry] < minX) minX = rowMinX[ry]
                     if (rowMaxX[ry] > maxX) maxX = rowMaxX[ry]
                 }
+
+                // Trim detached narrow edge borders/spines (e.g. book spine or panel frame at crop edge)
+                // separated from the real text by a gap wider than any normal word space (>= 1.25x line height).
+                if (maxX > minX && regW >= 48) {
+                    val colInk = IntArray(regW)
+                    for (ry in bandStart..bandEnd) {
+                        val rowOff = (regY + ry) * w + regX
+                        for (rx in minX..maxX) {
+                            val rgb = cropPixels[rowOff + rx]
+                            val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                            if (if (isDarkBg) lum > lumThreshold else lum < lumThreshold) {
+                                colInk[rx]++
+                            }
+                        }
+                    }
+                    val gapSplit = max(18, (bandH * 1.25f).roundToInt())
+                    data class HSeg(
+                        val start: Int,
+                        val end: Int,
+                        val ink: Int,
+                    )
+                    val segs = ArrayList<HSeg>(4)
+                    var sx = -1
+                    var lastNonEmpty = -1
+                    var segInk = 0
+                    for (rx in minX..maxX) {
+                        if (colInk[rx] > 0) {
+                            if (sx < 0) {
+                                sx = rx
+                                segInk = 0
+                            } else if (rx - lastNonEmpty - 1 >= gapSplit) {
+                                segs.add(HSeg(sx, lastNonEmpty, segInk))
+                                sx = rx
+                                segInk = 0
+                            }
+                            lastNonEmpty = rx
+                            segInk += colInk[rx]
+                        }
+                    }
+                    if (sx >= 0 && lastNonEmpty >= sx) {
+                        segs.add(HSeg(sx, lastNonEmpty, segInk))
+                    }
+                    if (segs.size >= 2) {
+                        val coreIdx = segs.indices.maxByOrNull { segs[it].ink } ?: 0
+                        val coreInk = segs[coreIdx].ink
+                        val edgeMargin = max(8, (regW * 0.04f).roundToInt())
+                        val maxBorderW = max(32, (bandH * 1.25f).roundToInt())
+                        var firstKeep = 0
+                        var lastKeep = segs.lastIndex
+                        while (firstKeep < coreIdx) {
+                            val seg = segs[firstKeep]
+                            val segW = seg.end - seg.start + 1
+                            if (seg.start <= edgeMargin && segW <= maxBorderW && seg.ink < coreInk * 0.75f) {
+                                firstKeep++
+                            } else {
+                                break
+                            }
+                        }
+                        while (lastKeep > coreIdx) {
+                            val seg = segs[lastKeep]
+                            val segW = seg.end - seg.start + 1
+                            if (seg.end >= regW - 1 - edgeMargin && segW <= maxBorderW && seg.ink < coreInk * 0.75f) {
+                                lastKeep--
+                            } else {
+                                break
+                            }
+                        }
+                        minX = segs[firstKeep].start
+                        maxX = segs[lastKeep].end
+                    }
+                }
+
                 val sX = if (maxX > minX) max(0, regX + minX - 5) else regX
                 val eX = if (maxX > minX) min(w, regX + maxX + 6) else regX + regW
                 if (eX - sX < 8) continue
@@ -854,16 +1327,21 @@ object LocalOcrService {
             return out
         }
 
-        val defaultThr = if (isDarkBg) 130 else 145
+        val defaultThr = defaultLumThreshold
         val initialSlices = sliceRegion(0, 0, w, h, defaultThr)
         if (initialSlices.isEmpty()) {
             return listOf(makeSlice(crop, 0, 0, w, h))
         }
 
-        // Motion-blurred / glowing shout text: gray vertical blur smears across inter-line gaps at lum<145.
+        // Motion-blurred / glowing shout text: gray vertical blur smears across inter-line gaps at default threshold.
         // If any slice is suspiciously tall (looks like multiple merged lines), re-slice ONLY that block
-        // using stricter core-ink thresholds so clean black letters split without affecting normal gray text.
-        val stricterThresholds = if (isDarkBg) intArrayOf(175, 205) else intArrayOf(95, 65)
+        // using stricter core-ink thresholds so clean letters split without affecting normal gray text.
+        val stricterThresholds =
+            if (isDarkBg) {
+                intArrayOf(max(175, defaultThr + 20).coerceAtMost(210), max(205, defaultThr + 45).coerceAtMost(230))
+            } else {
+                intArrayOf(95, 65)
+            }
         val refined = ArrayList<LineSlice>(initialSlices.size)
         for (slice in initialSlices) {
             val looksMerged = slice.localH >= 48f && (slice.localW / slice.localH) < 6.0f
@@ -1111,18 +1589,68 @@ object LocalOcrService {
         return PreparedLineBatch(batchN, targetH, batchW, widths, inputData)
     }
 
+    internal data class DecodedLine(
+        val text: String,
+        val meanConfidence: Float,
+        val minConfidence: Float,
+    )
+
+    internal fun isRecognizedLineReliable(decoded: DecodedLine): Boolean {
+        val text = decoded.text.trim()
+        if (text.isEmpty()) return false
+        val alnumCount = text.count { it.isLetterOrDigit() }
+        return when {
+            alnumCount == 0 -> decoded.meanConfidence >= 0.72f
+            alnumCount <= 3 -> decoded.meanConfidence >= 0.66f
+            else -> decoded.meanConfidence >= 0.56f
+        }
+    }
+
+    internal fun chunkLineIndicesByAspectRatio(
+        lineImgs: List<BufferedImage>,
+        maxBatchSize: Int = 8,
+    ): List<List<Int>> {
+        if (lineImgs.isEmpty()) return emptyList()
+        val drawWidths =
+            IntArray(lineImgs.size) { idx ->
+                val img = lineImgs[idx]
+                val aspect = img.width.toFloat() / img.height.toFloat().coerceAtLeast(1f)
+                (48f * aspect).roundToInt().coerceIn(8, 640)
+            }
+        val sorted = lineImgs.indices.sortedBy { drawWidths[it] }
+        val chunks = ArrayList<List<Int>>()
+        var current = ArrayList<Int>(maxBatchSize)
+        var minW = 0
+        for (idx in sorted) {
+            val w = drawWidths[idx]
+            val maxAllowedW = max((minW * 1.65f).roundToInt(), minW + 48)
+            if (current.isNotEmpty() && (current.size >= maxBatchSize || w > maxAllowedW)) {
+                chunks.add(current)
+                current = ArrayList(maxBatchSize)
+            }
+            if (current.isEmpty()) {
+                minW = w
+            }
+            current.add(idx)
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current)
+        }
+        return chunks
+    }
+
     private fun runPreparedLineBatch(
         env: ai.onnxruntime.OrtEnvironment,
         sess: OrtSession,
         dict: List<String>,
         prepared: PreparedLineBatch,
-    ): List<String> {
+    ): List<DecodedLine> {
         if (prepared.batchN == 0) return emptyList()
         val inputName = sess.inputNames.first()
         val shape = longArrayOf(prepared.batchN.toLong(), 3, prepared.targetH.toLong(), prepared.batchW.toLong())
         OnnxTensor.createTensor(env, FloatBuffer.wrap(prepared.inputData), shape).use { tensor ->
             sess.run(mapOf(inputName to tensor)).use { results ->
-                val outTensor = results[0] as? OnnxTensor ?: return List(prepared.batchN) { "" }
+                val outTensor = results[0] as? OnnxTensor ?: return List(prepared.batchN) { DecodedLine("", 0f, 0f) }
                 val outShape = outTensor.info.shape
                 if (outShape.size != 3 || outShape[0].toInt() != prepared.batchN) {
                     throw IllegalStateException("Unexpected batch output shape")
@@ -1135,7 +1663,7 @@ object LocalOcrService {
                 val itemSize = timeSteps * vocabSize
                 return List(prepared.batchN) { b ->
                     val slice = flat.copyOfRange(b * itemSize, (b + 1) * itemSize)
-                    ctcGreedyDecode(slice, timeSteps, vocabSize, dict)
+                    ctcGreedyDecodeWithConfidence(slice, timeSteps, vocabSize, dict)
                 }
             }
         }
@@ -1146,9 +1674,9 @@ object LocalOcrService {
         sess: OrtSession,
         dict: List<String>,
         lineImg: BufferedImage,
-    ): String {
+    ): DecodedLine {
         val prepared = prepareLineBatchTensor(listOf(lineImg))
-        return runPreparedLineBatch(env, sess, dict, prepared).firstOrNull().orEmpty()
+        return runPreparedLineBatch(env, sess, dict, prepared).firstOrNull() ?: DecodedLine("", 0f, 0f)
     }
 
     internal fun ctcGreedyDecode(
@@ -1156,25 +1684,58 @@ object LocalOcrService {
         timeSteps: Int,
         vocabSize: Int,
         dict: List<String>,
-    ): String {
+    ): String = ctcGreedyDecodeWithConfidence(logits, timeSteps, vocabSize, dict).text
+
+    internal fun ctcGreedyDecodeWithConfidence(
+        logits: FloatArray,
+        timeSteps: Int,
+        vocabSize: Int,
+        dict: List<String>,
+    ): DecodedLine {
         val sb = StringBuilder()
         var prevIdx = -1
+        var confSum = 0.0
+        var minConf = 1.0f
+        var confCount = 0
         for (t in 0 until timeSteps) {
             val base = t * vocabSize
             var bestIdx = 0
             var bestVal = Float.NEGATIVE_INFINITY
+            var rawSum = 0.0
             for (c in 0 until vocabSize) {
                 val v = logits[base + c]
+                rawSum += v
                 if (v > bestVal) {
                     bestVal = v
                     bestIdx = c
                 }
             }
             if (bestIdx != 0 && bestIdx != prevIdx && bestIdx < dict.size) {
-                sb.append(dict[bestIdx])
+                val tok = dict[bestIdx]
+                sb.append(tok)
+                if (tok != " ") {
+                    val prob =
+                        if (abs(rawSum - 1.0) < 0.03 && bestVal in 0f..1.001f) {
+                            bestVal.coerceIn(0f, 1f)
+                        } else {
+                            var sumExp = 0.0
+                            for (c in 0 until vocabSize) {
+                                sumExp += kotlin.math.exp((logits[base + c] - bestVal).toDouble())
+                            }
+                            if (sumExp > 0.0) (1.0 / sumExp).toFloat().coerceIn(0f, 1f) else 0f
+                        }
+                    confSum += prob
+                    if (prob < minConf) minConf = prob
+                    confCount++
+                }
             }
             prevIdx = bestIdx
         }
-        return sb.toString()
+        val meanConf = if (confCount > 0) (confSum / confCount).toFloat() else 0f
+        return DecodedLine(
+            text = sb.toString(),
+            meanConfidence = meanConf,
+            minConfidence = if (confCount > 0) minConf else 0f,
+        )
     }
 }

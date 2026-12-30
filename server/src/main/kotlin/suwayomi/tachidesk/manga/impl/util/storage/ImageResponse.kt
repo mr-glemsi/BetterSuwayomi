@@ -8,6 +8,8 @@ package suwayomi.tachidesk.manga.impl.util.storage
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import io.github.reactivecircus.cache4k.Cache
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import libcore.net.MimeUtils
 import okhttp3.Response
 import okhttp3.internal.closeQuietly
@@ -17,11 +19,19 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.minutes
 
 object ImageResponse {
     private const val STREAM_BUFFER_SIZE = 64 * 1024
+    private const val LOCK_STRIPE_COUNT = 128
+
+    private val lockStripes = Array(LOCK_STRIPE_COUNT) { Mutex() }
+    private val tmpFileSeq = AtomicLong(0L)
+
+    private fun lockForKey(cacheKey: String): Mutex =
+        lockStripes[(cacheKey.hashCode() and 0x7fffffff) % LOCK_STRIPE_COUNT]
 
     private fun pathToInputStream(path: String): InputStream = FileInputStream(path).buffered(STREAM_BUFFER_SIZE)
 
@@ -62,16 +72,20 @@ object ImageResponse {
         }
 
         val target = "$fileName."
+        var tmpFallback: String? = null
         File(directoryPath).listFiles().orEmpty().forEach { file ->
             if (file.name.startsWith(target)) {
                 val found = "$directoryPath/${file.name}"
                 if (!found.endsWith(".tmp")) {
                     resolvedFilePathCache.put(cacheKey, found)
+                    return found
                 }
-                return found
+                if (tmpFallback == null) {
+                    tmpFallback = found
+                }
             }
         }
-        return null
+        return tmpFallback
     }
 
     fun getCachedImageResponse(
@@ -99,26 +113,35 @@ object ImageResponse {
         staleBefore: Long = 0,
         fetcher: suspend () -> Response,
     ): Pair<InputStream, String> {
-        val cachedFile = findFileNameStartingWith(saveDir, fileName)
         val filePath = "$saveDir/$fileName"
 
-        // in case the cached file is a ".tmp" file something went wrong with the previous download, and it has to be downloaded again
-        val reusableCachedFile = cachedFile?.takeUnless { it.endsWith(".tmp") }
-
-        if (reusableCachedFile == null) {
-            return fetchAndSaveImage(saveDir, fileName, fetcher)
+        // Fast-path lock-free read when a valid, non-stale cached image already exists on disk.
+        val fastCached = findFileNameStartingWith(saveDir, fileName)?.takeUnless { it.endsWith(".tmp") }
+        if (fastCached != null && File(fastCached).lastModified() >= staleBefore) {
+            return getCachedImageResponse(fastCached, filePath)
         }
 
-        if (File(reusableCachedFile).lastModified() >= staleBefore) {
-            return getCachedImageResponse(reusableCachedFile, filePath)
-        }
+        // Single-flight per-file lock prevents concurrent browser <img> + OCR/AI requests for the same
+        // uncached page from colliding on Windows .tmp -> .jpg moves or double-downloading from sources.
+        return lockForKey(pathCacheKey(saveDir, fileName)).withLock {
+            val cachedFile = findFileNameStartingWith(saveDir, fileName)
+            val reusableCachedFile = cachedFile?.takeUnless { it.endsWith(".tmp") }
 
-        return try {
-            refreshCachedImage(reusableCachedFile, filePath, fetcher)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            getCachedImageResponse(reusableCachedFile, filePath)
+            if (reusableCachedFile == null) {
+                return@withLock fetchAndSaveImage(saveDir, fileName, fetcher)
+            }
+
+            if (File(reusableCachedFile).lastModified() >= staleBefore) {
+                return@withLock getCachedImageResponse(reusableCachedFile, filePath)
+            }
+
+            try {
+                refreshCachedImage(reusableCachedFile, filePath, fetcher)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                getCachedImageResponse(reusableCachedFile, filePath)
+            }
         }
     }
 
@@ -190,37 +213,64 @@ object ImageResponse {
         }
     }
 
-    /** Save image safely */
+    /** Save image safely using a unique temp file so concurrent callers never clash on Windows */
     fun saveImage(
         filePath: String,
         image: InputStream,
         mimeType: String?,
     ): Pair<String, String> {
-        val mimeType = mimeType?.takeIf { it.startsWith("image/") }?.lowercase()
-        val tmpSavePath = "$filePath.tmp"
+        val normalizedMime = mimeType?.takeIf { it.startsWith("image/") }?.lowercase()
+        val tmpSavePath = "$filePath.${tmpFileSeq.incrementAndGet()}.tmp"
         val tmpSaveFile = File(tmpSavePath)
-        image.use { input ->
-            tmpSaveFile.outputStream().buffered(STREAM_BUFFER_SIZE).use { output ->
-                input.copyTo(output, STREAM_BUFFER_SIZE)
-            }
-        }
-
-        // find image type
-        val imageType =
-            ImageUtil.findImageType { tmpSaveFile.inputStream() }
-                ?: ImageUtil.ImageType.entries.find {
-                    it.mime == mimeType
+        try {
+            image.use { input ->
+                tmpSaveFile.outputStream().buffered(STREAM_BUFFER_SIZE).use { output ->
+                    input.copyTo(output, STREAM_BUFFER_SIZE)
                 }
-        val extension =
-            imageType?.extension ?: mimeType?.let {
-                MimeUtils.guessExtensionFromMimeType(it)
-            } ?: "jpg"
+            }
 
-        val actualSavePath = "$filePath.$extension"
+            // find image type
+            val imageType =
+                ImageUtil.findImageType { tmpSaveFile.inputStream() }
+                    ?: ImageUtil.ImageType.entries.find {
+                        it.mime == normalizedMime
+                    }
+            val extension =
+                imageType?.extension ?: normalizedMime?.let {
+                    MimeUtils.guessExtensionFromMimeType(it)
+                } ?: "jpg"
 
-        Files.move(tmpSaveFile.toPath(), File(actualSavePath).toPath(), StandardCopyOption.REPLACE_EXISTING)
-        resolvedFilePathCache.put(filePath, actualSavePath)
-        return Pair(actualSavePath, imageType?.mime ?: mimeType ?: "image/jpeg")
+            val actualSavePath = "$filePath.$extension"
+            val targetFile = File(actualSavePath)
+
+            var moved = false
+            var lastMoveErr: IOException? = null
+            for (attempt in 0 until 4) {
+                try {
+                    Files.move(tmpSaveFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    moved = true
+                    break
+                } catch (e: IOException) {
+                    lastMoveErr = e
+                    if (attempt < 3) {
+                        Thread.sleep(35L * (attempt + 1))
+                    }
+                }
+            }
+            if (!moved) {
+                if (targetFile.isFile && targetFile.length() > 0L) {
+                    tmpSaveFile.delete()
+                } else {
+                    throw lastMoveErr ?: IOException("Failed to move $tmpSavePath to $actualSavePath")
+                }
+            }
+
+            resolvedFilePathCache.put(filePath, actualSavePath)
+            return Pair(actualSavePath, imageType?.mime ?: normalizedMime ?: "image/jpeg")
+        } catch (e: Exception) {
+            tmpSaveFile.delete()
+            throw e
+        }
     }
 
     fun clearCachedImage(
