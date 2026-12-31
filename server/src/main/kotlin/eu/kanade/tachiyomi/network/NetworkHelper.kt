@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.onEach
 import okhttp3.Cache
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
+import suwayomi.tachidesk.global.impl.WebView
 import suwayomi.tachidesk.manga.impl.util.source.GetSource
 import java.net.CookieHandler
 import java.net.CookieManager
@@ -91,6 +92,7 @@ class NetworkHelper(
                     ).addInterceptor(UncaughtExceptionInterceptor())
                     .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
                     .addInterceptor { chain ->
+                        WebView.awaitPendingFlush()
                         val request = chain.request()
                         val hasClearance =
                             cookieStore.get(request.url).any { it.name in CloudflareInterceptor.COOKIE_NAMES }

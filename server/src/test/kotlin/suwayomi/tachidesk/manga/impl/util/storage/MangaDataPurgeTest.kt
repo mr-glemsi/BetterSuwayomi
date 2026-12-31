@@ -390,9 +390,11 @@ class MangaDataPurgeTest : ApplicationTest() {
             val userId = defaultUserId()
             val dirs = Injekt.get<ApplicationDirs>()
             val nowMs = 1_800_000_000_000L
-            val staleEpochSec = (nowMs - 24L * 60L * 60L * 1000L) / 1000L
+            val expiredEpochSec = (nowMs - 15L * 24L * 60L * 60L * 1000L) / 1000L
+            val midAgeEpochSec = (nowMs - 48L * 60L * 60L * 1000L) / 1000L
             val recentEpochSec = (nowMs - 2L * 60L * 60L * 1000L) / 1000L
-            val staleFileMs = nowMs - 24L * 60L * 60L * 1000L
+            val expiredFileMs = nowMs - 15L * 24L * 60L * 60L * 1000L
+            val midAgeFileMs = nowMs - 48L * 60L * 60L * 1000L
             val recentFileMs = nowMs - 1L * 60L * 60L * 1000L
 
             fun insertRawManga(
@@ -411,44 +413,52 @@ class MangaDataPurgeTest : ApplicationTest() {
                         }.value
                 }
 
-            // 1. Eligible stale browse-only manga (initialized=false, no MangaUser, no Track, no chapters, old cover)
-            val staleBrowseId = insertRawManga("Stale Browse Card", initialized = false, lastFetchedAt = staleEpochSec)
+            // 1. Expired browse-only manga (> 14d old) -> Tier 2: BOTH DB row and cover deleted
+            val staleBrowseId = insertRawManga("Stale Browse Card", initialized = false, lastFetchedAt = expiredEpochSec)
             val staleThumb = File(dirs.tempThumbnailCacheRoot, "$staleBrowseId.jpg").apply {
                 parentFile.mkdirs()
                 writeBytes(ByteArray(256))
-                setLastModified(staleFileMs)
+                setLastModified(expiredFileMs)
+            }
+
+            // 1b. Active Discover-window browse-only manga (2d old, between 6h and 14d) -> Tier 1: cover deleted, DB row KEPT
+            val activeDiscoverId = insertRawManga("Active Discover Card", initialized = false, lastFetchedAt = midAgeEpochSec)
+            val activeDiscoverThumb = File(dirs.tempThumbnailCacheRoot, "$activeDiscoverId.jpg").apply {
+                parentFile.mkdirs()
+                writeBytes(ByteArray(320))
+                setLastModified(midAgeFileMs)
             }
 
             // 2. Initialized non-library manga (clicked at least once) -> MUST BE KEPT
-            val initializedId = insertRawManga("Clicked Browse Card", initialized = true, lastFetchedAt = staleEpochSec)
+            val initializedId = insertRawManga("Clicked Browse Card", initialized = true, lastFetchedAt = expiredEpochSec)
             val initializedThumb = File(dirs.tempThumbnailCacheRoot, "$initializedId.jpg").apply {
                 parentFile.mkdirs()
                 writeBytes(ByteArray(256))
-                setLastModified(staleFileMs)
+                setLastModified(expiredFileMs)
             }
 
             // 3. Library manga even with initialized=false -> MUST BE KEPT
-            val libUninitId = insertRawManga("Shared AutoClean Library Title", initialized = false, lastFetchedAt = staleEpochSec)
+            val libUninitId = insertRawManga("Shared AutoClean Library Title", initialized = false, lastFetchedAt = expiredEpochSec)
             transaction {
                 MangaUserTable.insert {
                     it[manga] = libUninitId
                     it[user] = userId
                     it[inLibrary] = true
-                    it[inLibraryAt] = staleEpochSec
+                    it[inLibraryAt] = expiredEpochSec
                 }
             }
             val libThumb = File(dirs.tempThumbnailCacheRoot, "$libUninitId.jpg").apply {
                 parentFile.mkdirs()
                 writeBytes(ByteArray(256))
-                setLastModified(staleFileMs)
+                setLastModified(expiredFileMs)
             }
 
-            // 4. Same-source uninitialized duplicate sharing title with library manga -> row & own thumb cleaned, library folder KEPT
-            val sameSourceDupId = insertRawManga("Shared AutoClean Library Title", initialized = false, lastFetchedAt = staleEpochSec)
+            // 4. Same-source expired uninitialized duplicate sharing title with library manga -> row & own thumb cleaned, library folder KEPT
+            val sameSourceDupId = insertRawManga("Shared AutoClean Library Title", initialized = false, lastFetchedAt = expiredEpochSec)
             val dupThumb = File(dirs.tempThumbnailCacheRoot, "$sameSourceDupId.jpg").apply {
                 parentFile.mkdirs()
                 writeBytes(ByteArray(192))
-                setLastModified(staleFileMs)
+                setLastModified(expiredFileMs)
             }
             val sourceName = GetSource.getSourceOrStub(0L).toString()
             val sharedDlFile = File(getMangaDownloadDir("Shared AutoClean Library Title", sourceName), "Chapter 1/001.jpg").apply {
@@ -461,7 +471,7 @@ class MangaDataPurgeTest : ApplicationTest() {
             }
 
             // 5. Removed-from-library manga (MangaUser row exists with inLibrary=false) -> MUST BE KEPT
-            val removedFromLibId = insertRawManga("Removed Lib Uninit", initialized = false, lastFetchedAt = staleEpochSec)
+            val removedFromLibId = insertRawManga("Removed Lib Uninit", initialized = false, lastFetchedAt = expiredEpochSec)
             transaction {
                 MangaUserTable.insert {
                     it[manga] = removedFromLibId
@@ -472,7 +482,7 @@ class MangaDataPurgeTest : ApplicationTest() {
             }
 
             // 6. Tracked non-library manga (no MangaUser row, initialized=false) -> MUST BE KEPT
-            val trackedId = insertRawManga("Tracked Uninit", initialized = false, lastFetchedAt = staleEpochSec)
+            val trackedId = insertRawManga("Tracked Uninit", initialized = false, lastFetchedAt = expiredEpochSec)
             transaction {
                 TrackRecordTable.insert {
                     it[mangaId] = trackedId
@@ -491,7 +501,7 @@ class MangaDataPurgeTest : ApplicationTest() {
             }
 
             // 7. Uninitialized manga with a bookmarked chapter -> MUST BE KEPT
-            val bookmarkedId = insertRawManga("Bookmarked Uninit", initialized = false, lastFetchedAt = staleEpochSec)
+            val bookmarkedId = insertRawManga("Bookmarked Uninit", initialized = false, lastFetchedAt = expiredEpochSec)
             transaction {
                 val chId =
                     ChapterTable
@@ -533,6 +543,7 @@ class MangaDataPurgeTest : ApplicationTest() {
             val allSeededIds =
                 listOf(
                     staleBrowseId,
+                    activeDiscoverId,
                     initializedId,
                     libUninitId,
                     sameSourceDupId,
@@ -547,16 +558,23 @@ class MangaDataPurgeTest : ApplicationTest() {
                 val res =
                     StorageManager.cleanupUnusedBrowseManga(
                         recentProtectMs = StorageManager.BROWSE_CLEANUP_RECENT_PROTECT_MS,
+                        dbRowRetentionMs = StorageManager.BROWSE_DB_ROW_RETENTION_MS,
                         nowMs = nowMs,
                     )
 
+                // Tier 2 (> 14d): DB row and cover deleted
                 assertTrue(staleBrowseId in res.deletedMangaIds)
                 assertTrue(sameSourceDupId in res.deletedMangaIds)
                 assertFalse(existsInDb(staleBrowseId))
                 assertFalse(staleThumb.exists())
                 assertFalse(existsInDb(sameSourceDupId))
                 assertFalse(dupThumb.exists())
-                assertTrue(res.freedBytes >= 256L + 192L)
+
+                // Tier 1 (6h..14d active Discover window): cover file deleted to save disk, DB row KEPT
+                assertFalse(activeDiscoverId in res.deletedMangaIds)
+                assertTrue(existsInDb(activeDiscoverId), "active Discover-window DB row must stay intact for 14 days")
+                assertFalse(activeDiscoverThumb.exists(), "Tier 1 must remove disk cover older than 6h")
+                assertTrue(res.freedBytes >= 256L + 192L + 320L)
 
                 // All protected rows & files MUST remain intact
                 assertTrue(existsInDb(initializedId), "initialized=true manga must not be auto-cleaned")
@@ -574,7 +592,7 @@ class MangaDataPurgeTest : ApplicationTest() {
             } finally {
                 sharedDlFile.parentFile?.parentFile?.deleteRecursively()
                 sharedPageFile.parentFile?.parentFile?.deleteRecursively()
-                listOf(staleThumb, initializedThumb, libThumb, dupThumb, recentThumb).forEach { it.delete() }
+                listOf(staleThumb, activeDiscoverThumb, initializedThumb, libThumb, dupThumb, recentThumb).forEach { it.delete() }
                 StorageManager.purgeMangaData(userId, mangaIds = allSeededIds.filter { it != libUninitId })
             }
         }
@@ -585,7 +603,7 @@ class MangaDataPurgeTest : ApplicationTest() {
             val markerFile = StorageManager.lastBrowseCleanupMarkerFile()
             markerFile.delete()
             val baseNowMs = 1_850_000_000_000L
-            val staleEpochSec = (baseNowMs - 48L * 60L * 60L * 1000L) / 1000L
+            val staleEpochSec = (baseNowMs - 15L * 24L * 60L * 60L * 1000L) / 1000L
 
             val firstId =
                 transaction {

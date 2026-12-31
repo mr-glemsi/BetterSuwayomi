@@ -12,6 +12,7 @@ import android.content.Context
 import eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeException
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Request
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.TestInstance
 import suwayomi.tachidesk.global.impl.KcefCloudflareSolver
+import suwayomi.tachidesk.global.impl.KcefWebView
 import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.test.ApplicationTest
 import uy.kohesive.injekt.Injekt
@@ -332,6 +334,116 @@ class CloudflareInterceptorTest : ApplicationTest() {
                 }
             assertEquals(url, ex.url)
             assertTrue(ex.message.orEmpty().contains("Open in WebView: $url"))
+        } finally {
+            KcefCloudflareSolver.resetStateForTests()
+        }
+    }
+
+    @Test
+    fun `WebView flush only updates markSolved and clearance UA for domains with changed cf_clearance`() {
+        val network = Injekt.get<NetworkHelper>()
+        val existingHost = "unchanged-cf.example.org"
+        val newHost = "newly-cleared.example.org"
+        val oldUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OldAgent/140.0"
+        val newUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NewAgent/147.0"
+        val oldSolvedAt = System.currentTimeMillis() - 18L * 60L * 1000L
+        val newSolvedAt = System.currentTimeMillis()
+        val future = System.currentTimeMillis() + 3_600_000L
+
+        try {
+            KcefCloudflareSolver.resetStateForTests()
+            network.clearanceAgents.record(existingHost, oldUa, oldSolvedAt)
+            KcefCloudflareSolver.markSolved(existingHost, oldSolvedAt)
+            val existingCookie =
+                Cookie
+                    .Builder()
+                    .name("cf_clearance")
+                    .value("same_old_value")
+                    .domain(existingHost)
+                    .path("/")
+                    .secure()
+                    .expiresAt(future)
+                    .build()
+            network.cookieStore.addAllBatch(listOf(existingCookie), synchronous = true)
+
+            val freshCookie =
+                Cookie
+                    .Builder()
+                    .name("cf_clearance")
+                    .value("brand_new_value")
+                    .domain(newHost)
+                    .path("/")
+                    .secure()
+                    .expiresAt(future)
+                    .build()
+
+            KcefWebView.syncFlushedCookies(
+                cookies = listOf(existingCookie, freshCookie),
+                activeHost = "www.$newHost",
+                userAgent = newUa,
+                synchronous = true,
+                networkHelper = network,
+                solvedAtMs = newSolvedAt,
+            )
+
+            // Unrelated domain keeps its original UA and proactive-refresh timestamp.
+            assertEquals(oldUa, network.clearanceAgents.find(existingHost))
+            assertEquals(oldSolvedAt, KcefCloudflareSolver.findLastClearedAt(existingHost))
+
+            // Newly solved domain gets updated UA and timestamp for both cookie domain and active host.
+            assertEquals(newUa, network.clearanceAgents.find(newHost))
+            assertEquals(newUa, network.clearanceAgents.find("www.$newHost"))
+            assertEquals(newSolvedAt, KcefCloudflareSolver.findLastClearedAt(newHost))
+            assertEquals(newSolvedAt, KcefCloudflareSolver.findLastClearedAt("www.$newHost"))
+
+            // Clearing in-memory solver state (restart simulation) still recovers clearedAt from ClearanceAgents.
+            KcefCloudflareSolver.resetStateForTests()
+            assertEquals(newSolvedAt, KcefCloudflareSolver.findLastClearedAt(newHost))
+            assertEquals(oldSolvedAt, KcefCloudflareSolver.findLastClearedAt(existingHost))
+        } finally {
+            KcefCloudflareSolver.resetStateForTests()
+            network.clearanceAgents.clear(existingHost)
+            network.clearanceAgents.clear(newHost)
+            network.clearanceAgents.clear("www.$newHost")
+            network.cookieStore.remove(URI("https://$existingHost"))
+            network.cookieStore.remove(URI("https://$newHost"))
+        }
+    }
+
+    @Test
+    fun `proactive failure cooldown prevents retry storm without blocking reactive solve`() {
+        val host = "proactive-cooldown.example.org"
+        val url = "https://$host/manga".toHttpUrl()
+        var proactiveCalls = 0
+        var reactiveCalls = 0
+
+        try {
+            KcefCloudflareSolver.resetStateForTests()
+            KcefCloudflareSolver.markSolved(host, System.currentTimeMillis() - 20L * 60L * 1000L)
+            KcefCloudflareSolver.testSolverOverride = { _, proactive ->
+                if (proactive) {
+                    proactiveCalls++
+                    KcefCloudflareSolver.SolveResult.Failed("interactive challenge")
+                } else {
+                    reactiveCalls++
+                    KcefCloudflareSolver.SolveResult.Success("Mozilla/5.0 Chrome/147.0")
+                }
+            }
+
+            // First proactive attempt fails and enters proactive cooldown.
+            val firstProactive = KcefCloudflareSolver.solveForRequest(url, proactive = true)
+            assertTrue(firstProactive is KcefCloudflareSolver.SolveResult.Failed)
+            assertEquals(1, proactiveCalls)
+
+            // Subsequent proactive triggers must be suppressed during proactive cooldown.
+            KcefCloudflareSolver.maybeScheduleProactiveRefresh(url)
+            Thread.sleep(100)
+            assertEquals(1, proactiveCalls)
+
+            // Reactive solve is NOT blocked by proactive cooldown.
+            val reactiveResult = KcefCloudflareSolver.solveForRequest(url, proactive = false)
+            assertTrue(reactiveResult is KcefCloudflareSolver.SolveResult.Success)
+            assertEquals(1, reactiveCalls)
         } finally {
             KcefCloudflareSolver.resetStateForTests()
         }

@@ -1,7 +1,9 @@
 package suwayomi.tachidesk.global.impl
 
+import eu.kanade.tachiyomi.network.ClearanceAgents
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import suwayomi.tachidesk.server.serverConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -67,6 +69,7 @@ import java.awt.image.DataBufferInt
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Collections
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -137,6 +140,46 @@ class KcefWebView {
                 cookie.expiresAt < 253402300799999L, // okhttp3.internal.http.MAX_DATE
                 Date(cookie.expiresAt),
             )
+        }
+
+        internal fun syncFlushedCookies(
+            cookies: List<Cookie>,
+            activeHost: String,
+            userAgent: String,
+            synchronous: Boolean,
+            networkHelper: NetworkHelper = this.networkHelper,
+            solvedAtMs: Long = System.currentTimeMillis(),
+        ) {
+            val previousClearance =
+                networkHelper.cookieStore
+                    .getStoredCookies()
+                    .filter { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
+                    .associate { cookie -> ClearanceAgents.normalizeDomain(cookie.domain) to cookie.value }
+            val updatedClearance =
+                cookies.filter { cookie ->
+                    cookie.name in CloudflareInterceptor.COOKIE_NAMES &&
+                        cookie.value.isNotBlank() &&
+                        previousClearance[ClearanceAgents.normalizeDomain(cookie.domain)] != cookie.value
+                }
+            if (updatedClearance.isNotEmpty()) {
+                val normalizedActiveHost = ClearanceAgents.normalizeDomain(activeHost)
+                updatedClearance.forEach { cookie ->
+                    val normCookieDomain = ClearanceAgents.normalizeDomain(cookie.domain)
+                    networkHelper.clearanceAgents.record(normCookieDomain, userAgent, solvedAtMs)
+                    KcefCloudflareSolver.markSolved(normCookieDomain, solvedAtMs)
+                    if (normalizedActiveHost.isNotEmpty() &&
+                        (
+                            normalizedActiveHost == normCookieDomain ||
+                                normalizedActiveHost.endsWith(".$normCookieDomain") ||
+                                (normCookieDomain.startsWith("www.") && normalizedActiveHost == normCookieDomain.removePrefix("www."))
+                        )
+                    ) {
+                        networkHelper.clearanceAgents.record(normalizedActiveHost, userAgent, solvedAtMs)
+                        KcefCloudflareSolver.markSolved(normalizedActiveHost, solvedAtMs)
+                    }
+                }
+            }
+            networkHelper.cookieStore.addAllBatch(cookies, synchronous = synchronous || updatedClearance.isNotEmpty())
         }
     }
 
@@ -545,9 +588,13 @@ class KcefWebView {
             }
 
         logger.debug { "Start loading cookies" }
-        CefCookieManager.getGlobalManager().apply {
+        val syncClearanceToCef = serverConfig.flareSolverrEnabled.value
+        CefHelper.getGlobalCookieManager().apply {
             val cookies = networkHelper.cookieStore.getStoredCookies()
             for (cookie in cookies) {
+                if (!syncClearanceToCef && cookie.name in CloudflareInterceptor.COOKIE_NAMES) {
+                    continue
+                }
                 try {
                     if (!setCookie(
                             "https://" + cookie.domain,
@@ -789,9 +836,20 @@ class KcefWebView {
 
     private fun flush(wait: Boolean = false) {
         logger.trace { "Start cookie flush" }
+        if (!flushWithManager(CefHelper.getGlobalCookieManager(), wait)) {
+            logger.warn { "CEF visitAllCookies returned false during WebView flush; refreshing global cookie manager handle" }
+            if (!flushWithManager(CefHelper.getGlobalCookieManager(forceRefresh = true), wait)) {
+                logger.warn { "CEF visitAllCookies failed again after refreshing global cookie manager handle" }
+            }
+        }
+    }
+
+    private fun flushWithManager(
+        cookieManager: CefCookieManager,
+        wait: Boolean,
+    ): Boolean {
         val latch = if (wait) CountDownLatch(1) else null
-        val cookieManager = CefCookieManager.getGlobalManager()
-        val collected = mutableListOf<Cookie>()
+        val collected = Collections.synchronizedList(mutableListOf<Cookie>())
         val visited =
             cookieManager.visitAllCookies { it, count, total, _ ->
                 try {
@@ -824,17 +882,14 @@ class KcefWebView {
                 } finally {
                     if (count >= total - 1) {
                         try {
-                            val hasClearance = collected.any { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
-                            if (hasClearance) {
-                                val ua = webViewUserAgent ?: networkHelper.defaultUserAgentProvider()
-                                collected
-                                    .filter { cookie -> cookie.name in CloudflareInterceptor.COOKIE_NAMES }
-                                    .forEach { cookie ->
-                                        networkHelper.clearanceAgents.record(cookie.domain, ua)
-                                        KcefCloudflareSolver.markSolved(cookie.domain)
-                                    }
-                            }
-                            networkHelper.cookieStore.addAllBatch(collected, synchronous = wait || hasClearance)
+                            val ua = webViewUserAgent ?: networkHelper.defaultUserAgentProvider()
+                            val snapshot = synchronized(collected) { collected.toList() }
+                            syncFlushedCookies(
+                                cookies = snapshot,
+                                activeHost = currentHost,
+                                userAgent = ua,
+                                synchronous = wait,
+                            )
                         } catch (e: Exception) {
                             logger.warn(e) { "Persisting flushed cookies failed" }
                         } finally {
@@ -844,14 +899,18 @@ class KcefWebView {
                 }
                 return@visitAllCookies true
             }
+        if (!visited) {
+            return false
+        }
         cookieManager.flushStore(null)
-        if (wait && visited) {
+        if (wait) {
             try {
                 latch?.await(2500, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
         }
+        return true
     }
 
     private fun keyEvent(

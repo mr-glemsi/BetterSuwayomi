@@ -43,9 +43,12 @@ class PersistentCookieStore(
                                 .filter { !it.hasExpired() }
                                 .groupBy { it.domain.lowercase() }
                                 .mapValues { it.value.distinctBy { c -> c.name to c.path } }
-                        nonExpiredCookies.forEach { (domain, cookies) ->
-                            cookieMap[domain] = cookies
-                            domainsToSave.add(domain)
+                        nonExpiredCookies.forEach { (parsedDomain, parsedCookies) ->
+                            val merged =
+                                (cookieMap[parsedDomain].orEmpty() + parsedCookies)
+                                    .distinctBy { c -> c.name to c.path }
+                            cookieMap[parsedDomain] = merged
+                            domainsToSave.add(parsedDomain)
                         }
                         domainsToSave.add(domain)
                     } catch (_: Exception) {
@@ -120,7 +123,7 @@ class PersistentCookieStore(
 
     override fun removeAll(): Boolean =
         lock.withLock {
-            val wasNotEmpty = cookieMap.isEmpty()
+            val wasNotEmpty = cookieMap.isNotEmpty()
             prefs.edit().clear().apply()
             cookieMap.clear()
             wasNotEmpty

@@ -25,6 +25,7 @@ import org.jetbrains.exposed.v1.jdbc.statements.toExecutable
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jsoup.Jsoup
 import suwayomi.tachidesk.global.model.table.GlobalMetaTable
+import suwayomi.tachidesk.manga.impl.MangaRating
 import suwayomi.tachidesk.manga.impl.track.tracker.DeletableTracker
 import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
 import suwayomi.tachidesk.manga.impl.track.tracker.model.Track
@@ -274,6 +275,7 @@ object Track {
 
         tracker.bind(userId, track, hasReadChapters)
         val recordId = upsertTrackRecord(userId, track)
+        MangaRating.invalidateMangaRating(mangaId)
         syncLocalChaptersFromTrackIfEnabled(userId, mangaId, track.last_chapter_read)
 
         var lastChapterRead: Double? = null
@@ -346,12 +348,16 @@ object Track {
         if (hasRecordForTracker) {
             val updatedTrack = trackRecord.copy(id = existingTrackRecord.id, mangaId = mangaId).toTrack()
 
-            return updateTrackRecord(userId, updatedTrack)
+            return updateTrackRecord(userId, updatedTrack).also {
+                MangaRating.invalidateMangaRating(mangaId)
+            }
         }
 
         val newTrack = trackRecord.copy(mangaId = mangaId).toTrack()
 
-        return insertTrackRecord(userId, newTrack)
+        return insertTrackRecord(userId, newTrack).also {
+            MangaRating.invalidateMangaRating(mangaId)
+        }
     }
 
     suspend fun refresh(
@@ -390,6 +396,7 @@ object Track {
         transaction {
             TrackRecordTable.deleteWhere { TrackRecordTable.id eq recordId and (TrackRecordTable.user eq userId) }
         }
+        MangaRating.invalidateMangaRating(recordDb[TrackRecordTable.mangaId].value)
     }
 
     suspend fun update(

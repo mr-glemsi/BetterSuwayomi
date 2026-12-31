@@ -290,6 +290,9 @@ class CategoryMutation {
         transaction {
             // The default category row is protected from rename and landing-flag changes;
             if (patch.name != null) {
+                require(!patch.name.trim().equals(Category.DEFAULT_CATEGORY_NAME, ignoreCase = true)) {
+                    "'name' must not be ${Category.DEFAULT_CATEGORY_NAME}"
+                }
                 CategoryTable.update({
                     CategoryTable.id inList ids and (CategoryTable.user eq userId) and (CategoryTable.isDefaultCategory eq false)
                 }) { update ->
@@ -440,7 +443,7 @@ class CategoryMutation {
                 "'name' must be unique"
             }
         }
-        require(!name.equals(Category.DEFAULT_CATEGORY_NAME, ignoreCase = true)) {
+        require(!name.trim().equals(Category.DEFAULT_CATEGORY_NAME, ignoreCase = true)) {
             "'name' must not be ${Category.DEFAULT_CATEGORY_NAME}"
         }
         if (order != null) {

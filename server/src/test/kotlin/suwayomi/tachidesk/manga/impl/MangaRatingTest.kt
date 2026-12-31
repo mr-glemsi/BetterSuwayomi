@@ -38,13 +38,150 @@ class MangaRatingTest : ApplicationTest() {
         assertNotNull((schema.getType("MangaType") as? GraphQLObjectType)?.getFieldDefinition("cachedRating"))
     }
     @Test
-    fun `cleanSearchTitle strips edition and language tags`() {
+    fun `cleanSearchTitle strips edition, compound, platform, and author tags while preserving protected brackets`() {
         assertEquals("Solo Leveling", MangaRating.cleanSearchTitle("Solo Leveling (Official) [TR]"))
         assertEquals(
             "Omniscient Reader's Viewpoint",
             MangaRating.cleanSearchTitle("Omniscient Reader's Viewpoint [Webtoon] (Full Color)"),
         )
+        assertEquals(
+            "Secret Class",
+            MangaRating.cleanSearchTitle("Secret Class (Official Colored) (R-18) [Tapas]"),
+        )
+        assertEquals(
+            "But You’re the Same Age as My Daughter?!",
+            MangaRating.cleanSearchTitle("But You’re the Same Age as My Daughter?! (Kkan)", author = "Kkan", artist = "MOAI"),
+        )
+        assertEquals(
+            "Chainsaw Man",
+            MangaRating.cleanSearchTitle("Chainsaw Man (Tatsuki Fujimoto)", author = "Fujimoto, Tatsuki"),
+        )
+        assertEquals(
+            "Solo Leveling",
+            MangaRating.cleanSearchTitle("Solo Leveling (Official - Kkan / MOAI)", author = "Kkan", artist = "MOAI"),
+        )
+        // Protected work-differentiating brackets and bracket-only titles must be preserved
+        assertEquals("Kaguya-sama (Doujinshi)", MangaRating.cleanSearchTitle("Kaguya-sama (Doujinshi)"))
+        assertEquals("Re:Zero (Light Novel)", MangaRating.cleanSearchTitle("Re:Zero (Light Novel)"))
+        assertEquals("Some Series (Part 2)", MangaRating.cleanSearchTitle("Some Series (Part 2)"))
+        assertEquals("[Oshi no Ko]", MangaRating.cleanSearchTitle("[Oshi no Ko]"))
     }
+
+    @Test
+    fun `stripFallbackTrailingBrackets strips unknown trailing author tags safely`() {
+        assertEquals("Chainsaw Man", MangaRating.stripFallbackTrailingBrackets("Chainsaw Man (Tatsuki Fujimoto)"))
+        assertEquals("Her Rejuvenation", MangaRating.stripFallbackTrailingBrackets("Her Rejuvenation (Some Author)"))
+        assertNull(MangaRating.stripFallbackTrailingBrackets("Kaguya-sama (Doujinshi)"))
+        assertNull(MangaRating.stripFallbackTrailingBrackets("Re:Zero (Arc 3)"))
+        assertNull(MangaRating.stripFallbackTrailingBrackets("[Oshi no Ko]"))
+        assertNull(MangaRating.stripFallbackTrailingBrackets("Plain Title"))
+    }
+
+    @Test
+    fun `parseAniListSearchResponse skips NOVEL format and matches fallback trailing author titles`() {
+        val json =
+            """
+            {
+              "data": {
+                "Page": {
+                  "media": [
+                    {
+                      "id": 2001,
+                      "format": "NOVEL",
+                      "siteUrl": "https://anilist.co/manga/2001",
+                      "averageScore": 92,
+                      "meanScore": 91,
+                      "title": { "romaji": "Solo Leveling", "english": "Solo Leveling", "native": null },
+                      "synonyms": [],
+                      "stats": { "scoreDistribution": [{ "amount": 50000 }] }
+                    },
+                    {
+                      "id": 2002,
+                      "format": "MANGA",
+                      "siteUrl": "https://anilist.co/manga/2002",
+                      "averageScore": 86,
+                      "meanScore": 86,
+                      "title": { "romaji": "Na Honjaman Level Up", "english": "Solo Leveling", "native": null },
+                      "synonyms": [],
+                      "stats": { "scoreDistribution": [{ "amount": 10000 }] }
+                    }
+                  ]
+                }
+              }
+            }
+            """.trimIndent()
+
+        val mangaOnly = MangaRating.parseAniListSearchResponse("Solo Leveling (UnknownAuthor)", json)
+        assertNotNull(mangaOnly)
+        assertEquals("86%", mangaOnly.displayScore)
+        assertEquals("https://anilist.co/manga/2002", mangaOnly.url)
+    }
+
+    @Test
+    fun `parseJikanSearchResponse skips Light Novel and Novel entries`() {
+        val json =
+            """
+            {
+              "data": [
+                {
+                  "mal_id": 10,
+                  "type": "Light Novel",
+                  "url": "https://myanimelist.net/manga/10/LN",
+                  "title": "Overlord",
+                  "score": 8.95,
+                  "scored_by": 90000
+                },
+                {
+                  "mal_id": 11,
+                  "type": "Manga",
+                  "url": "https://myanimelist.net/manga/11/Manga",
+                  "title": "Overlord",
+                  "score": 7.80,
+                  "scored_by": 20000
+                }
+              ]
+            }
+            """.trimIndent()
+
+        val rating = MangaRating.parseJikanSearchResponse("Overlord", json)
+        assertNotNull(rating)
+        assertEquals("7.80", rating.displayScore)
+        assertEquals("https://myanimelist.net/manga/11/Manga", rating.url)
+    }
+
+    @Test
+    fun `resolveTitleCascade flags degraded fallback when AniList hits transient failure`() =
+        runBlocking {
+            val muRating =
+                MangaRatingType(
+                    provider = "MangaUpdates",
+                    iconUrl = "/api/v1/track/7/thumbnail",
+                    score = 7.06,
+                    maxScore = 10,
+                    displayScore = "7.06",
+                    voteCount = 54,
+                    url = "https://www.mangaupdates.com/series/test",
+                    matchedTitle = "Her Rejuvenation",
+                )
+
+            val degraded =
+                MangaRating.resolveTitleCascade(
+                    aniListLookup = { MangaRating.ProviderLookupResult.TransientFailure(retryAfterMs = 60_000L) },
+                    jikanLookup = { MangaRating.ProviderLookupResult.NotFound },
+                    mangaUpdatesLookup = { MangaRating.ProviderLookupResult.Found(muRating) },
+                )
+            assertEquals("MangaUpdates", degraded.rating?.provider)
+            assertTrue(degraded.degradedByTransientFailure)
+
+            val cleanFallback =
+                MangaRating.resolveTitleCascade(
+                    aniListLookup = { MangaRating.ProviderLookupResult.NotFound },
+                    jikanLookup = { MangaRating.ProviderLookupResult.NotFound },
+                    mangaUpdatesLookup = { MangaRating.ProviderLookupResult.Found(muRating) },
+                )
+            assertEquals("MangaUpdates", cleanFallback.rating?.provider)
+            assertTrue(!cleanFallback.degradedByTransientFailure)
+        }
 
     @Test
     fun `titleMatchScore matches exact titles and synonyms while rejecting unrelated titles`() {
@@ -282,6 +419,9 @@ class MangaRatingTest : ApplicationTest() {
             assertTrue(abs(loadedA.normalizedScore - 86.5) < 0.001)
             assertEquals(12345, loadedA.voteCount)
             assertNull(map[mangaIdB])
+
+            MangaRating.invalidateMangaRating(mangaIdA)
+            assertNull(MangaRating.getCachedRatingsByMangaIds(listOf(mangaIdA))[mangaIdA])
         } finally {
             transaction {
                 MangaTable.deleteWhere { MangaTable.id eq mangaIdA }

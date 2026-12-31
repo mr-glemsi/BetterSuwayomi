@@ -87,6 +87,7 @@ object StorageManager {
     private const val MAX_SINGLE_MEMORY_ENTRY_BYTES = 16L * 1024L * 1024L
     private const val RECENT_PROTECT_MS = 10L * 60L * 1000L
     internal const val BROWSE_CLEANUP_RECENT_PROTECT_MS = 6L * 60L * 60L * 1000L
+    internal const val BROWSE_DB_ROW_RETENTION_MS = 14L * 24L * 60L * 60L * 1000L
     private const val LAST_BROWSE_CLEANUP_MARKER = ".last_browse_data_cleanup"
 
     data class StorageStats(
@@ -1293,6 +1294,7 @@ object StorageManager {
         intervalDays: Int = serverConfig.autoCleanBrowseDataDays.value,
         nowMs: Long = System.currentTimeMillis(),
         recentProtectMs: Long = BROWSE_CLEANUP_RECENT_PROTECT_MS,
+        dbRowRetentionMs: Long = BROWSE_DB_ROW_RETENTION_MS,
     ): UnusedBrowseCleanupResult? {
         if (intervalDays <= 0) {
             return null
@@ -1306,7 +1308,12 @@ object StorageManager {
         if (lastRunMs in 1L..nowMs && (nowMs - lastRunMs) < intervalMs) {
             return null
         }
-        val result = cleanupUnusedBrowseManga(recentProtectMs = recentProtectMs, nowMs = nowMs)
+        val result =
+            cleanupUnusedBrowseManga(
+                recentProtectMs = recentProtectMs,
+                dbRowRetentionMs = dbRowRetentionMs,
+                nowMs = nowMs,
+            )
         runCatching {
             markerFile.parentFile?.mkdirs()
             markerFile.writeText(nowMs.toString())
@@ -1317,14 +1324,18 @@ object StorageManager {
     }
 
     /**
-     * Automatically removes unvisited Discover / Browse / Search series that were never opened
-     * (initialized == false), have no MangaUserTable row (never in library), no TrackRecordTable row,
-     * no read/bookmarked/downloaded chapters, and were not recently fetched or had a cover downloaded.
-     * Only deletes each eligible series' own DB row and its own <mangaId> cover files — never touches
-     * shared SourceName/Title download or page cache folders (protectedLibraryDirKeys safe).
+     * Two-tier automatic cleanup for unvisited Discover / Browse / Search series (initialized == false,
+     * no MangaUserTable / TrackRecordTable / CategoryMangaTable rows, no read/bookmarked/downloaded chapters):
+     * - Tier 1 (frequent): removes disk cover files older than [recentProtectMs] (default 6h) while keeping
+     *   the lightweight MangaTable row so active Discover feeds never hit missing-ID errors and can re-fetch
+     *   covers on demand.
+     * - Tier 2 (deferred): deletes MangaTable rows older than [dbRowRetentionMs] (default 14d, aligned with
+     *   Discover cache TTL) along with their cover files.
+     * Never touches shared SourceName/Title library download or page cache folders (protectedLibraryDirKeys safe).
      */
     suspend fun cleanupUnusedBrowseManga(
         recentProtectMs: Long = BROWSE_CLEANUP_RECENT_PROTECT_MS,
+        dbRowRetentionMs: Long = BROWSE_DB_ROW_RETENTION_MS,
         nowMs: Long = System.currentTimeMillis(),
     ): UnusedBrowseCleanupResult =
         cleanupMutex.withLock {
@@ -1461,79 +1472,105 @@ object StorageManager {
                 }
 
                 val thumbFilesByMangaId = indexThumbnailFilesByMangaId()
-                val recentCutoffMs = if (recentProtectMs > 0L) nowMs - recentProtectMs else Long.MIN_VALUE
+                val effectiveDbRetentionMs = maxOf(dbRowRetentionMs, recentProtectMs)
+                val coverCutoffMs = if (recentProtectMs > 0L) nowMs - recentProtectMs else Long.MIN_VALUE
+                val dbRowCutoffMs = if (effectiveDbRetentionMs > 0L) nowMs - effectiveDbRetentionMs else Long.MIN_VALUE
 
-                val eligibleIds = ArrayList<Int>(candidates.size)
+                val eligibleDbDeleteIds = ArrayList<Int>(candidates.size)
+                val eligibleCoverCleanIds = ArrayList<Int>(candidates.size)
                 for (candidate in candidates) {
                     if (candidate.id in activeQueuedMangaIds) continue
 
-                    if (recentProtectMs > 0L) {
-                        val recentlyFetched =
-                            (candidate.lastFetchedAt > 0L && candidate.lastFetchedAt * 1000L >= recentCutoffMs) ||
-                                (candidate.thumbnailUrlLastFetched > 0L && candidate.thumbnailUrlLastFetched * 1000L >= recentCutoffMs) ||
-                                (candidate.chaptersLastFetchedAt > 0L && candidate.chaptersLastFetchedAt * 1000L >= recentCutoffMs)
-                        if (recentlyFetched) continue
+                    val latestDbActivityMs =
+                        maxOf(
+                            if (candidate.lastFetchedAt > 0L) candidate.lastFetchedAt * 1000L else 0L,
+                            if (candidate.thumbnailUrlLastFetched > 0L) candidate.thumbnailUrlLastFetched * 1000L else 0L,
+                            if (candidate.chaptersLastFetchedAt > 0L) candidate.chaptersLastFetchedAt * 1000L else 0L,
+                        )
+                    val thumbFiles = thumbFilesByMangaId[candidate.id].orEmpty()
+                    val latestThumbMs = thumbFiles.maxOfOrNull { it.lastModified() } ?: 0L
+                    val latestActivityMs = maxOf(latestDbActivityMs, latestThumbMs)
 
-                        val thumbFiles = thumbFilesByMangaId[candidate.id]
-                        if (thumbFiles != null && thumbFiles.any { it.lastModified() >= recentCutoffMs }) {
-                            continue
-                        }
+                    val isOlderThanRecentProtect = recentProtectMs <= 0L || latestActivityMs < coverCutoffMs
+                    if (!isOlderThanRecentProtect) {
+                        continue
                     }
 
-                    // Keep protectedLibraryDirKeys respected: even if a same-source duplicate shares a
-                    // library folder key, only its own DB row and <mangaId> cover file may be removed,
-                    // never any shared SourceName/Title folder on disk.
-                    val srcName =
-                        sourceNameCache.getOrPut(candidate.sourceId) {
-                            runCatching { GetSource.getSourceOrStub(candidate.sourceId).toString() }
-                                .getOrDefault("Source ${candidate.sourceId}")
+                    val isExpiredForDbDelete = effectiveDbRetentionMs <= 0L || latestActivityMs < dbRowCutoffMs
+                    if (isExpiredForDbDelete) {
+                        // Keep protectedLibraryDirKeys respected: even if a same-source duplicate shares a
+                        // library folder key, only its own DB row and <mangaId> cover file may be removed,
+                        // never any shared SourceName/Title folder on disk.
+                        val srcName =
+                            sourceNameCache.getOrPut(candidate.sourceId) {
+                                runCatching { GetSource.getSourceOrStub(candidate.sourceId).toString() }
+                                    .getOrDefault("Source ${candidate.sourceId}")
+                            }
+                        val sharesProtectedLibraryDir = mangaDirKey(srcName, candidate.title) in protectedLibraryDirKeys
+                        if (sharesProtectedLibraryDir) {
+                            logger.debug {
+                                "Auto-cleaning expired unvisited duplicate mangaId=${candidate.id} sharing protected library folder; only DB row and <mangaId> cover will be removed"
+                            }
                         }
-                    val sharesProtectedLibraryDir = mangaDirKey(srcName, candidate.title) in protectedLibraryDirKeys
-                    if (sharesProtectedLibraryDir) {
-                        logger.debug {
-                            "Auto-cleaning unvisited duplicate mangaId=${candidate.id} sharing protected library folder; only DB row and <mangaId> cover will be removed"
-                        }
+                        eligibleDbDeleteIds.add(candidate.id)
+                    } else if (thumbFiles.isNotEmpty()) {
+                        // Tier 1: free disk cover cache while retaining the lightweight DB row during Discover TTL.
+                        eligibleCoverCleanIds.add(candidate.id)
                     }
-
-                    eligibleIds.add(candidate.id)
                 }
 
-                if (eligibleIds.isEmpty()) {
+                if (eligibleDbDeleteIds.isEmpty() && eligibleCoverCleanIds.isEmpty()) {
                     return@withContext UnusedBrowseCleanupResult(0, 0L, 0, emptyList())
                 }
 
-                // Atomically re-verify eligibility inside the delete transaction to guard against
+                // Atomically re-verify eligibility inside the transaction to guard against
                 // concurrent user clicks / library adds while scanning.
-                val deletedIds = ArrayList<Int>(eligibleIds.size)
+                val deletedIds = ArrayList<Int>(eligibleDbDeleteIds.size)
+                val coverOnlyCleanIds = ArrayList<Int>(eligibleCoverCleanIds.size)
                 transaction {
-                    eligibleIds.chunked(500).forEach { chunk ->
-                        val stillUninitialized =
-                            MangaTable
-                                .select(MangaTable.id)
-                                .where { (MangaTable.id inList chunk) and (MangaTable.initialized eq false) }
-                                .map { it[MangaTable.id].value }
-                                .toHashSet()
-                        if (stillUninitialized.isEmpty()) return@forEach
+                    fun filterConfirmedUninitialized(ids: List<Int>): List<Int> {
+                        val confirmedAll = ArrayList<Int>(ids.size)
+                        ids.chunked(500).forEach { chunk ->
+                            val stillUninitialized =
+                                MangaTable
+                                    .select(MangaTable.id)
+                                    .where { (MangaTable.id inList chunk) and (MangaTable.initialized eq false) }
+                                    .map { it[MangaTable.id].value }
+                                    .toHashSet()
+                            if (stillUninitialized.isEmpty()) return@forEach
 
-                        val checkIds = stillUninitialized.toList()
-                        MangaUserTable
-                            .select(MangaUserTable.manga)
-                            .where { MangaUserTable.manga inList checkIds }
-                            .forEach { stillUninitialized.remove(it[MangaUserTable.manga].value) }
-                        TrackRecordTable
-                            .select(TrackRecordTable.mangaId)
-                            .where { TrackRecordTable.mangaId inList checkIds }
-                            .forEach { stillUninitialized.remove(it[TrackRecordTable.mangaId].value) }
-                        CategoryMangaTable
-                            .select(CategoryMangaTable.manga)
-                            .where { CategoryMangaTable.manga inList checkIds }
-                            .forEach { stillUninitialized.remove(it[CategoryMangaTable.manga].value) }
+                            val checkIds = stillUninitialized.toList()
+                            MangaUserTable
+                                .select(MangaUserTable.manga)
+                                .where { MangaUserTable.manga inList checkIds }
+                                .forEach { stillUninitialized.remove(it[MangaUserTable.manga].value) }
+                            TrackRecordTable
+                                .select(TrackRecordTable.mangaId)
+                                .where { TrackRecordTable.mangaId inList checkIds }
+                                .forEach { stillUninitialized.remove(it[TrackRecordTable.mangaId].value) }
+                            CategoryMangaTable
+                                .select(CategoryMangaTable.manga)
+                                .where { CategoryMangaTable.manga inList checkIds }
+                                .forEach { stillUninitialized.remove(it[CategoryMangaTable.manga].value) }
 
-                        if (stillUninitialized.isNotEmpty()) {
-                            val confirmed = stillUninitialized.toList()
-                            MangaTable.deleteWhere { MangaTable.id inList confirmed }
-                            deletedIds.addAll(confirmed)
+                            if (stillUninitialized.isNotEmpty()) {
+                                confirmedAll.addAll(stillUninitialized)
+                            }
                         }
+                        return confirmedAll
+                    }
+
+                    if (eligibleDbDeleteIds.isNotEmpty()) {
+                        val confirmedDelete = filterConfirmedUninitialized(eligibleDbDeleteIds)
+                        confirmedDelete.chunked(500).forEach { chunk ->
+                            MangaTable.deleteWhere { MangaTable.id inList chunk }
+                        }
+                        deletedIds.addAll(confirmedDelete)
+                    }
+
+                    if (eligibleCoverCleanIds.isNotEmpty()) {
+                        val confirmedCoverOnly = filterConfirmedUninitialized(eligibleCoverCleanIds)
+                        coverOnlyCleanIds.addAll(confirmedCoverOnly)
                     }
                 }
 
@@ -1549,13 +1586,22 @@ object StorageManager {
                         }
                     }
                 }
+                for (mangaId in coverOnlyCleanIds) {
+                    for (file in thumbFilesByMangaId[mangaId].orEmpty()) {
+                        val len = file.length()
+                        if (file.delete()) {
+                            freedBytes += len
+                            deletedFiles += 1
+                        }
+                    }
+                }
 
                 if (deletedFiles > 0) {
                     ImageResponse.invalidatePathCache()
                 }
-                if (deletedIds.isNotEmpty()) {
+                if (deletedIds.isNotEmpty() || deletedFiles > 0) {
                     logger.info {
-                        "Auto-cleaned ${deletedIds.size} unused browse series (${freedBytes / 1024} KB, $deletedFiles cover files)"
+                        "Auto-cleaned unused browse data: ${deletedIds.size} expired DB rows, $deletedFiles cover files (${freedBytes / 1024} KB)"
                     }
                 }
 

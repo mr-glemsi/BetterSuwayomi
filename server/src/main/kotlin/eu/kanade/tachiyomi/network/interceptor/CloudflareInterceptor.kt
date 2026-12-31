@@ -26,6 +26,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import suwayomi.tachidesk.global.impl.KcefCloudflareSolver
+import suwayomi.tachidesk.global.impl.WebView
 import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.server.util.buildSocksProxyUrl
 import uy.kohesive.injekt.injectLazy
@@ -50,6 +51,7 @@ class CloudflareInterceptor(
     private val network: NetworkHelper by injectLazy()
 
     override fun intercept(chain: Interceptor.Chain): Response {
+        WebView.awaitPendingFlush()
         val originalRequest = chain.request()
 
         logger.trace { "CloudflareInterceptor is being used." }

@@ -74,4 +74,27 @@ class ClearanceAgentsTest {
         assertNull(KcefWebSettings.buildUserAgentMetadata("Dalvik/2.1.0 (Linux; U; Android 14)"))
         assertNull(KcefWebSettings.navigatorPlatformFor("CustomClient/1.0"))
     }
+
+    @Test
+    fun `resolves www alias and persists clearedAt timestamp alongside legacy 2-column entries`() {
+        val file = tempDir.resolve("clearance-agents-ts.tsv")
+        val legacyUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/145.0.0.0 Safari/537.36"
+        val freshUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/147.0.0.0 Safari/537.36"
+        file.toFile().writeText("legacy.example.org\t$legacyUa\n")
+
+        val loaded = ClearanceAgents(file)
+        assertEquals(legacyUa, loaded.find("legacy.example.org"))
+        assertEquals(0L, loaded.findClearedAt("legacy.example.org"))
+
+        val solvedAt = 1_798_743_219_000L
+        loaded.record("www.alias-test.org", freshUa, solvedAt)
+        assertEquals(freshUa, loaded.find("alias-test.org"))
+        assertEquals(solvedAt, loaded.findClearedAt("alias-test.org"))
+
+        val reloaded = ClearanceAgents(file)
+        assertEquals(freshUa, reloaded.find("alias-test.org"))
+        assertEquals(solvedAt, reloaded.findClearedAt("alias-test.org"))
+        assertEquals(legacyUa, reloaded.find("legacy.example.org"))
+        assertEquals(0L, reloaded.findClearedAt("legacy.example.org"))
+    }
 }

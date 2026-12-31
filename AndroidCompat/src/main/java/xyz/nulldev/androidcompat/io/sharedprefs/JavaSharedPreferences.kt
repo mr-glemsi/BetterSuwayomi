@@ -182,10 +182,16 @@ class JavaSharedPreferences(
                  key.0 = value1
                  key.1 = value2
                  key.size = 2
+                 Only delete exact set-item suffixes so sibling keys with a shared prefix
+                 (e.g. example.co vs example.co.uk) are never wiped.
                  */
+                val prefix = action.key + "."
                 preferences.keys.forEach { key ->
-                    if (key.startsWith(action.key + ".")) {
-                        preferences.remove(key)
+                    if (key.startsWith(prefix)) {
+                        val suffix = key.substring(prefix.length)
+                        if (suffix == "size" || (suffix.isNotEmpty() && suffix.all(Char::isDigit))) {
+                            preferences.remove(key)
+                        }
                     }
                 }
 

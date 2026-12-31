@@ -42,6 +42,7 @@ import xyz.nulldev.androidcompat.webkit.CefHelper
 import xyz.nulldev.androidcompat.webkit.KcefWebSettings
 import xyz.nulldev.androidcompat.webkit.dispose
 import java.awt.Rectangle
+import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -69,10 +70,11 @@ object KcefCloudflareSolver {
     private val inflightSolves = ConcurrentHashMap<String, CompletableFuture<SolveResult>>()
     private val lastClearedAt = ConcurrentHashMap<String, Long>()
     private val failedCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val proactiveCooldownUntil = ConcurrentHashMap<String, Long>()
     private val proactiveInflight = ConcurrentHashMap.newKeySet<String>()
 
     /** Default reactive timeout: fast enough to fall back to manual WebView if interactive Turnstile appears. */
-    private const val REACTIVE_SOLVE_TIMEOUT_MS = 12_000L
+    private const val REACTIVE_SOLVE_TIMEOUT_MS = 15_000L
 
     /** Slightly longer timeout when refreshing proactively in the background while user is reading. */
     private const val PROACTIVE_SOLVE_TIMEOUT_MS = 16_000L
@@ -80,11 +82,14 @@ object KcefCloudflareSolver {
     /** Wait up to 15s for KCEF engine startup on first use. */
     private const val CEF_START_TIMEOUT_MS = 15_000L
 
-    /** Refresh proactively after 24 minutes (before Cloudflare's typical 30-minute Challenge Passage TTL). */
-    private const val PROACTIVE_REFRESH_AGE_MS = 24L * 60L * 1000L
+    /** Refresh proactively after 14 minutes so both 15-minute and 30-minute Cloudflare Challenge Passage windows stay warm. */
+    private const val PROACTIVE_REFRESH_AGE_MS = 14L * 60L * 1000L
 
     /** Cooldown after a failed silent attempt (e.g. interactive CAPTCHA required) to avoid thrashing. */
     private const val FAILURE_COOLDOWN_MS = 30_000L
+
+    /** Cooldown after a failed proactive refresh so interactive-only sites are not retried on every request. */
+    private const val PROACTIVE_FAILURE_COOLDOWN_MS = 5L * 60L * 1000L
 
     private const val POLL_INTERVAL_MS = 600L
 
@@ -108,17 +113,22 @@ object KcefCloudflareSolver {
      * Records that [domain] just received a valid `cf_clearance` (e.g. from manual WebView or silent solve),
      * resetting any failure cooldown and starting the proactive refresh clock.
      */
-    fun markSolved(domain: String) {
+    fun markSolved(
+        domain: String,
+        solvedAtMs: Long = System.currentTimeMillis(),
+    ) {
         val host = ClearanceAgents.normalizeDomain(domain)
         if (host.isEmpty()) return
-        lastClearedAt[host] = System.currentTimeMillis()
+        lastClearedAt[host] = solvedAtMs
         failedCooldownUntil.remove(host)
+        proactiveCooldownUntil.remove(host)
     }
 
     internal fun resetStateForTests() {
         inflightSolves.clear()
         lastClearedAt.clear()
         failedCooldownUntil.clear()
+        proactiveCooldownUntil.clear()
         proactiveInflight.clear()
         testSolverOverride = null
     }
@@ -167,7 +177,9 @@ object KcefCloudflareSolver {
                 }
 
                 is SolveResult.Failed -> {
-                    if (!proactive) {
+                    if (proactive) {
+                        proactiveCooldownUntil[host] = System.currentTimeMillis() + PROACTIVE_FAILURE_COOLDOWN_MS
+                    } else {
                         failedCooldownUntil[host] = System.currentTimeMillis() + FAILURE_COOLDOWN_MS
                     }
                     logger.debug { "Silent KCEF Cloudflare solve did not clear $host: ${result.reason}" }
@@ -177,7 +189,9 @@ object KcefCloudflareSolver {
             result
         } catch (e: Exception) {
             val failed = SolveResult.Failed(e.message ?: e::class.simpleName.orEmpty())
-            if (!proactive) {
+            if (proactive) {
+                proactiveCooldownUntil[host] = System.currentTimeMillis() + PROACTIVE_FAILURE_COOLDOWN_MS
+            } else {
                 failedCooldownUntil[host] = System.currentTimeMillis() + FAILURE_COOLDOWN_MS
             }
             newFuture.complete(failed)
@@ -190,7 +204,7 @@ object KcefCloudflareSolver {
     /**
      * Non-blocking check called on successful responses for Cloudflare-cleared hosts.
      * If `cf_clearance` is older than [PROACTIVE_REFRESH_AGE_MS], refreshes it quietly in the background
-     * before Cloudflare's 30-minute Challenge Passage window expires.
+     * before Cloudflare's Challenge Passage window expires.
      */
     fun maybeScheduleProactiveRefresh(url: HttpUrl) {
         if (!isAvailable()) return
@@ -205,6 +219,8 @@ object KcefCloudflareSolver {
 
         val cooldownUntil = failedCooldownUntil[host]
         if (cooldownUntil != null && now < cooldownUntil) return
+        val proactiveUntil = proactiveCooldownUntil[host]
+        if (proactiveUntil != null && now < proactiveUntil) return
         if (inflightSolves.containsKey(host)) return
         if (!proactiveInflight.add(host)) return
 
@@ -218,8 +234,10 @@ object KcefCloudflareSolver {
         }
     }
 
-    private fun findLastClearedAt(host: String): Long? {
-        var current = host
+    internal fun findLastClearedAt(host: String): Long? {
+        val normalized = ClearanceAgents.normalizeDomain(host)
+        if (normalized.isEmpty()) return null
+        var current = normalized
         while (current.isNotEmpty()) {
             lastClearedAt[current]?.let { return it }
             val dotIdx = current.indexOf('.')
@@ -228,7 +246,10 @@ object KcefCloudflareSolver {
             if ('.' !in parent) break
             current = parent
         }
-        return null
+        if (!normalized.startsWith("www.")) {
+            lastClearedAt["www.$normalized"]?.let { return it }
+        }
+        return networkHelper.clearanceAgents.findClearedAt(normalized)
     }
 
     private fun chooseTargetUrl(url: HttpUrl): String {
@@ -283,10 +304,13 @@ object KcefCloudflareSolver {
 
             var browser: CefBrowser? = null
             try {
-                val cookieManager = CefCookieManager.getGlobalManager()
+                val cookieManager = CefHelper.getGlobalCookieManager()
                 // Remove stale cf_clearance for this host inside CEF so Cloudflare issues a brand-new token
                 runCatching {
                     cookieManager.deleteCookies("${url.scheme}://$host/", "cf_clearance")
+                    if (host.startsWith("www.")) {
+                        cookieManager.deleteCookies("${url.scheme}://${host.removePrefix("www.")}/", "cf_clearance")
+                    }
                 }
 
                 // Sync non-clearance cookies for this host so login/session cookies remain intact
@@ -386,7 +410,7 @@ object KcefCloudflareSolver {
 
                 val deadline = System.currentTimeMillis() + solveTimeoutMs
                 while (System.currentTimeMillis() < deadline && !solvedSignal.get()) {
-                    val foundCookies = readHostCookiesFromCef(cookieManager, host)
+                    val foundCookies = readHostCookiesFromCef(host)
                     val freshClearance =
                         foundCookies.firstOrNull { c ->
                             c.name in CloudflareInterceptor.COOKIE_NAMES &&
@@ -396,10 +420,13 @@ object KcefCloudflareSolver {
                     if (freshClearance != null) {
                         solvedSignal.set(true)
                         val ua = resolvedUa.get().ifBlank { networkHelper.defaultUserAgentProvider() }
-                        networkHelper.clearanceAgents.record(host, ua)
-                        networkHelper.clearanceAgents.record(freshClearance.domain, ua)
+                        val solvedAt = System.currentTimeMillis()
+                        networkHelper.clearanceAgents.record(host, ua, solvedAt)
+                        networkHelper.clearanceAgents.record(freshClearance.domain, ua, solvedAt)
+                        markSolved(host, solvedAt)
+                        markSolved(freshClearance.domain, solvedAt)
                         networkHelper.cookieStore.addAllBatch(foundCookies, synchronous = true)
-                        cookieManager.flushStore(null)
+                        CefHelper.getGlobalCookieManager().flushStore(null)
                         return@withLock SolveResult.Success(userAgent = ua)
                     }
                     Thread.sleep(POLL_INTERVAL_MS)
@@ -412,11 +439,18 @@ object KcefCloudflareSolver {
             }
         }
 
-    private fun readHostCookiesFromCef(
+    private fun readHostCookiesFromCef(host: String): List<Cookie> {
+        val first = readHostCookiesOnce(CefHelper.getGlobalCookieManager(), host)
+        if (first != null) return first
+        logger.warn { "CEF visitAllCookies returned false for $host; refreshing global cookie manager handle" }
+        return readHostCookiesOnce(CefHelper.getGlobalCookieManager(forceRefresh = true), host).orEmpty()
+    }
+
+    private fun readHostCookiesOnce(
         cookieManager: CefCookieManager,
         host: String,
-    ): List<Cookie> {
-        val collected = mutableListOf<Cookie>()
+    ): List<Cookie>? {
+        val collected = Collections.synchronizedList(mutableListOf<Cookie>())
         val latch = CountDownLatch(1)
         val visited =
             cookieManager.visitAllCookies { cefCookie, count, total, _ ->
@@ -456,9 +490,10 @@ object KcefCloudflareSolver {
                 }
                 true
             }
-        if (visited) {
-            runCatching { latch.await(1500, TimeUnit.MILLISECONDS) }
+        if (!visited) {
+            return null
         }
-        return collected
+        runCatching { latch.await(1500, TimeUnit.MILLISECONDS) }
+        return synchronized(collected) { collected.toList() }
     }
 }

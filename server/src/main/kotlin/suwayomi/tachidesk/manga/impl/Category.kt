@@ -7,6 +7,7 @@ package suwayomi.tachidesk.manga.impl
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
@@ -34,6 +35,8 @@ import suwayomi.tachidesk.manga.model.table.getWithUserData
 import suwayomi.tachidesk.manga.model.table.toDataClass
 
 object Category {
+    private val logger = KotlinLogging.logger {}
+
     /**
      * The new category will be placed at the end of the list
      */
@@ -180,6 +183,64 @@ object Category {
             }
         }
     }
+
+    /**
+     * Removes stray non-default categories named "Default" (case-insensitive) that could be left over
+     * from older backups or imports. Any manga linked only to the duplicate row automatically returns
+     * to the real system Default category because CategoryMangaTable cascades on category delete.
+     */
+    fun cleanupDuplicateDefaultCategories(userId: Int? = null): Int =
+        transaction {
+            val nonDefaultRows =
+                CategoryTable
+                    .selectAll()
+                    .where {
+                        if (userId != null) {
+                            (CategoryTable.isDefaultCategory eq false) and (CategoryTable.user eq userId)
+                        } else {
+                            CategoryTable.isDefaultCategory eq false
+                        }
+                    }.orderBy(CategoryTable.order to SortOrder.ASC, CategoryTable.id to SortOrder.ASC)
+                    .filter { it[CategoryTable.name].trim().equals(DEFAULT_CATEGORY_NAME, ignoreCase = true) }
+
+            if (nonDefaultRows.isEmpty()) {
+                return@transaction 0
+            }
+
+            var removedCount = 0
+            nonDefaultRows
+                .groupBy { it[CategoryTable.user].value }
+                .forEach { (rowUserId, duplicateRows) ->
+                    val existingDefaultId = getDefaultCategoryId(rowUserId)
+                    val idsToDelete =
+                        if (existingDefaultId != null) {
+                            duplicateRows.map { it[CategoryTable.id].value }
+                        } else {
+                            val promotedId = duplicateRows.first()[CategoryTable.id].value
+                            CategoryTable.update({ CategoryTable.id eq promotedId }) {
+                                it[CategoryTable.name] = DEFAULT_CATEGORY_NAME
+                                it[CategoryTable.isDefaultCategory] = true
+                                it[CategoryTable.isDefault] = true
+                                it[CategoryTable.order] = 0
+                            }
+                            duplicateRows.drop(1).map { it[CategoryTable.id].value }
+                        }
+
+                    if (idsToDelete.isNotEmpty()) {
+                        CategoryTable.deleteWhere {
+                            (CategoryTable.id inList idsToDelete) and (CategoryTable.user eq rowUserId)
+                        }
+                        removedCount += idsToDelete.size
+                    }
+                    normalizeCategories(rowUserId)
+                }
+
+            if (removedCount > 0) {
+                logger.info { "Removed $removedCount duplicate non-default '$DEFAULT_CATEGORY_NAME' category row(s)" }
+            }
+
+            removedCount
+        }
 
     /** make sure category order numbers starts from 1 and is consecutive */
     fun normalizeCategories(userId: Int) {

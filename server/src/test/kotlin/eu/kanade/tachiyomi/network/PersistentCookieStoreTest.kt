@@ -30,6 +30,8 @@ class PersistentCookieStoreTest : ApplicationTest() {
             "cf-test.example.org",
             "www.cf-test.example.org",
             "expiry-test.example.org",
+            "prefix-test.co",
+            "prefix-test.co.uk",
         )
 
     private fun store(): PersistentCookieStore = PersistentCookieStore(Injekt.get<Application>())
@@ -187,5 +189,59 @@ class PersistentCookieStoreTest : ApplicationTest() {
                 .map { it.name }
         assertFalse("expired_cf" in storedNames)
         assertTrue("active_cf" in storedNames)
+    }
+
+    @Test
+    fun `updating a domain does not wipe sibling domains sharing the same prefix on disk`() {
+        val cookieStore = store()
+        val future = System.currentTimeMillis() + 60_000
+        cookieStore.addAllBatch(
+            listOf(
+                Cookie
+                    .Builder()
+                    .name("cf_clearance")
+                    .value("uk_token")
+                    .domain("prefix-test.co.uk")
+                    .path("/")
+                    .secure()
+                    .expiresAt(future)
+                    .build(),
+                Cookie
+                    .Builder()
+                    .name("cf_clearance")
+                    .value("co_token_1")
+                    .domain("prefix-test.co")
+                    .path("/")
+                    .secure()
+                    .expiresAt(future)
+                    .build(),
+            ),
+            synchronous = true,
+        )
+
+        cookieStore.addAllBatch(
+            listOf(
+                Cookie
+                    .Builder()
+                    .name("cf_clearance")
+                    .value("co_token_2")
+                    .domain("prefix-test.co")
+                    .path("/")
+                    .secure()
+                    .expiresAt(future + 10_000)
+                    .build(),
+            ),
+            synchronous = true,
+        )
+
+        val reloaded = store()
+        assertEquals(
+            listOf("uk_token"),
+            reloaded.get("https://prefix-test.co.uk/".toHttpUrl()).filter { it.name == "cf_clearance" }.map { it.value },
+        )
+        assertEquals(
+            listOf("co_token_2"),
+            reloaded.get("https://prefix-test.co/".toHttpUrl()).filter { it.name == "cf_clearance" }.map { it.value },
+        )
     }
 }

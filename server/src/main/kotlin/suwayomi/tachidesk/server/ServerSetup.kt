@@ -14,6 +14,7 @@ import dorkbox.updates.Updates
 import eu.kanade.tachiyomi.App
 import eu.kanade.tachiyomi.createAppModule
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.source.local.LocalSource
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.javalin.json.JavalinJackson3
@@ -28,7 +29,6 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.bouncycastle.jce.provider.BouncyCastleProvider
-import org.cef.network.CefCookieManager
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.lowerCase
@@ -46,6 +46,7 @@ import suwayomi.tachidesk.global.model.table.UserAccountTable
 import suwayomi.tachidesk.graphql.types.AuthMode
 import suwayomi.tachidesk.graphql.types.DatabaseType
 import suwayomi.tachidesk.i18n.LocalizationHelper
+import suwayomi.tachidesk.manga.impl.Category
 import suwayomi.tachidesk.manga.impl.backup.proto.ProtoBackupExport
 import suwayomi.tachidesk.manga.impl.download.DownloadManager
 import suwayomi.tachidesk.manga.impl.extension.Extension
@@ -68,6 +69,7 @@ import uy.kohesive.injekt.api.get
 import xyz.nulldev.androidcompat.AndroidCompat
 import xyz.nulldev.androidcompat.AndroidCompatInitializer
 import xyz.nulldev.androidcompat.androidCompatModule
+import xyz.nulldev.androidcompat.webkit.CefHelper
 import xyz.nulldev.androidcompat.webkit.KcefWebViewProvider
 import xyz.nulldev.ts.config.ApplicationRootDir
 import xyz.nulldev.ts.config.BASE_LOGGER_NAME
@@ -268,9 +270,13 @@ fun applicationSetup() {
                             val networkHelper = Injekt.get<NetworkHelper>()
                             val logger = KotlinLogging.logger {}
                             logger.info { "Start loading cookies" }
-                            CefCookieManager.getGlobalManager().apply {
+                            val syncClearanceToCef = serverConfig.flareSolverrEnabled.value
+                            CefHelper.getGlobalCookieManager().apply {
                                 val cookies = networkHelper.cookieStore.getStoredCookies()
                                 for (cookie in cookies) {
+                                    if (!syncClearanceToCef && cookie.name in CloudflareInterceptor.COOKIE_NAMES) {
+                                        continue
+                                    }
                                     try {
                                         if (!setCookie(
                                                 "https://" + cookie.domain,
@@ -480,6 +486,9 @@ fun applicationSetup() {
     // start automated global updates
     val updater = Injekt.get<IUpdater>()
     (updater as Updater).scheduleUpdateTask()
+
+    // remove any stray duplicate non-default "Default" categories left over from older backups
+    Category.cleanupDuplicateDefaultCategories()
 
     // start automated backups
     ProtoBackupExport.scheduleAutomatedBackupTask()

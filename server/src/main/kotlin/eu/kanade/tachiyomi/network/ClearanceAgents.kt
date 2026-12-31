@@ -17,14 +17,19 @@ import kotlin.io.path.readLines
 import kotlin.io.path.writeText
 
 /**
- * Tracks the User-Agent string that earned Cloudflare clearance per domain so
- * subsequent API requests for cleared hosts keep matching Client Hints / UA.
+ * Tracks the User-Agent string and solve timestamp that earned Cloudflare clearance per domain so
+ * subsequent API requests keep matching Client Hints / UA and proactive refresh survives restarts.
  */
 class ClearanceAgents(
     customStorePath: Path? = null,
 ) {
+    private data class ClearanceEntry(
+        val userAgent: String,
+        val clearedAt: Long = 0L,
+    )
+
     private val logger = KotlinLogging.logger {}
-    private val agents = ConcurrentHashMap<String, String>()
+    private val agents = ConcurrentHashMap<String, ClearanceEntry>()
     private val storeLock = Any()
 
     @Volatile
@@ -44,12 +49,13 @@ class ClearanceAgents(
             if (path != null && path.isRegularFile()) {
                 runCatching {
                     path.readLines().forEach { line ->
-                        val tabIdx = line.indexOf('\t')
-                        if (tabIdx <= 0) return@forEach
-                        val domain = normalizeDomain(line.substring(0, tabIdx))
-                        val ua = line.substring(tabIdx + 1).trim()
+                        val parts = line.split('\t')
+                        if (parts.size < 2) return@forEach
+                        val domain = normalizeDomain(parts[0])
+                        val ua = parts[1].trim()
+                        val clearedAt = parts.getOrNull(2)?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                         if (domain.isNotEmpty() && ua.isNotEmpty()) {
-                            agents[domain] = ua
+                            agents[domain] = ClearanceEntry(userAgent = ua, clearedAt = clearedAt)
                         }
                     }
                 }.onFailure {
@@ -70,7 +76,13 @@ class ClearanceAgents(
         val content =
             agents.entries
                 .sortedBy { it.key }
-                .joinToString("\n") { (domain, ua) -> "$domain\t$ua" }
+                .joinToString("\n") { (domain, entry) ->
+                    if (entry.clearedAt > 0L) {
+                        "$domain\t${entry.userAgent}\t${entry.clearedAt}"
+                    } else {
+                        "$domain\t${entry.userAgent}"
+                    }
+                }
         temp.writeText(content)
         try {
             Files.move(
@@ -91,6 +103,7 @@ class ClearanceAgents(
     fun record(
         domain: String,
         userAgent: String,
+        clearedAt: Long = System.currentTimeMillis(),
     ) {
         val normDomain = normalizeDomain(domain)
         val cleanUa = userAgent.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim()
@@ -98,19 +111,21 @@ class ClearanceAgents(
 
         ensureLoaded()
         synchronized(storeLock) {
-            val previous = agents.put(normDomain, cleanUa)
-            if (previous != cleanUa) {
+            val next = ClearanceEntry(userAgent = cleanUa, clearedAt = clearedAt.coerceAtLeast(0L))
+            val previous = agents.put(normDomain, next)
+            if (previous != next) {
                 runCatching { persistLocked() }
                     .onFailure { logger.warn(it) { "Failed to persist clearance User-Agent for $normDomain" } }
             }
         }
     }
 
-    fun find(host: String): String? {
-        var current = normalizeDomain(host)
-        if (current.isEmpty()) return null
+    private fun findEntry(host: String): ClearanceEntry? {
+        val normalized = normalizeDomain(host)
+        if (normalized.isEmpty()) return null
 
         ensureLoaded()
+        var current = normalized
         while (current.isNotEmpty()) {
             agents[current]?.let { return it }
             val dotIdx = current.indexOf('.')
@@ -119,8 +134,15 @@ class ClearanceAgents(
             if ('.' !in parent) break
             current = parent
         }
+        if (!normalized.startsWith("www.")) {
+            agents["www.$normalized"]?.let { return it }
+        }
         return null
     }
+
+    fun find(host: String): String? = findEntry(host)?.userAgent
+
+    fun findClearedAt(host: String): Long? = findEntry(host)?.clearedAt
 
     fun clear(domain: String) {
         val normDomain = normalizeDomain(domain)

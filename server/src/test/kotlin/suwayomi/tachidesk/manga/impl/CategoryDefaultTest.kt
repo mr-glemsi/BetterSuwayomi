@@ -245,6 +245,49 @@ class CategoryDefaultTest : ApplicationTest() {
     }
 
     @Test
+    fun `backup restore maps case-insensitive default names and cleans existing duplicate default rows`() {
+        val userId = createUser("backuprestore_dup")
+        val defaultCategoryId = Category.getDefaultCategoryId(userId)!!
+        val mangaId = createManga("DupDefaultManga", userId)
+
+        // Simulate a stray non-default "Default" row left over from an older backup
+        val bogusDefaultId =
+            transaction {
+                CategoryTable
+                    .insertAndGetId {
+                        it[CategoryTable.name] = "Default"
+                        it[CategoryTable.order] = 1
+                        it[CategoryTable.isDefaultCategory] = false
+                        it[CategoryTable.user] = userId
+                    }.value
+            }
+        CategoryManga.addMangaToCategory(userId, mangaId, bogusDefaultId)
+
+        // Cleanup removes the bogus row and returns its manga to the real built-in Default bucket
+        val removed = Category.cleanupDuplicateDefaultCategories(userId)
+        assertEquals(1, removed)
+        assertEquals(1, categoriesOf(userId).size)
+        assertEquals(defaultCategoryId, categoriesOf(userId).single().id)
+        assertEquals(1, Category.getCategorySize(userId, defaultCategoryId))
+
+        // Restoring lowercase/padded "default" entries must still map onto the real Default row
+        val mapping =
+            BackupCategoryHandler.restore(
+                userId,
+                listOf(
+                    BackupCategory(" default ", 0),
+                    BackupCategory("DEFAULT", 1),
+                    BackupCategory("RealCat", 2),
+                ),
+            )
+        val afterCats = categoriesOf(userId)
+        assertEquals(1, afterCats.count { it.name.trim().equals("Default", true) })
+        assertEquals(2, afterCats.size)
+        assertEquals(defaultCategoryId, mapping[0])
+        assertEquals(defaultCategoryId, mapping[1])
+    }
+
+    @Test
     fun `sync delete protection keeps the default row and removes remote-absent landing category`() =
         runTest {
             val userId = createUser("syncprotect_a")

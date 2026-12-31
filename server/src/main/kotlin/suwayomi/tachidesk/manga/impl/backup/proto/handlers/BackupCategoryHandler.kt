@@ -61,9 +61,13 @@ object BackupCategoryHandler {
         backupCategories: List<BackupCategory>,
         syncMode: SyncRestoreMode = SyncRestoreMode.NONE,
     ): Map<Int, Int> {
+        Category.cleanupDuplicateDefaultCategories(userId)
+
         val dbCategories = Category.getCategoryList(userId, includeDefault = true)
-        val dbCategoriesByName = dbCategories.associateBy { it.name }
-        val dbCategoriesByUid = dbCategories.associateBy { it.uid }
+        val defaultCategory = dbCategories.firstOrNull { it.isDefaultCategory }
+        val nonDefaultCategories = dbCategories.filterNot { it.isDefaultCategory }
+        val dbCategoriesByName = nonDefaultCategories.associateBy { it.name.trim().lowercase() }
+        val dbCategoriesByUid = nonDefaultCategories.filter { it.uid != 0L }.associateBy { it.uid }
 
         var nextOrder = dbCategories.maxOfOrNull { it.order }?.plus(1) ?: 0
 
@@ -71,14 +75,54 @@ object BackupCategoryHandler {
         val ranks = IntArray(backupCategories.size)
         backupCategories
             .withIndex()
-            .filter { (_, backupCategory) -> !backupCategory.name.equals(Category.DEFAULT_CATEGORY_NAME, true) }
+            .filter { (_, backupCategory) -> !backupCategory.name.trim().equals(Category.DEFAULT_CATEGORY_NAME, true) }
             .sortedBy { (_, backupCategory) -> backupCategory.order }
             .forEachIndexed { rank, (index, _) -> ranks[index] = rank + 1 }
 
         val categoryIds =
             transaction {
+                var resolvedDefaultId = defaultCategory?.id
+
                 backupCategories
                     .mapIndexed { index, backupCategory ->
+                        val normalizedName = backupCategory.name.trim()
+                        val isBackupDefault = normalizedName.equals(Category.DEFAULT_CATEGORY_NAME, ignoreCase = true)
+
+                        if (isBackupDefault) {
+                            val existingDefault = defaultCategory
+                            if (existingDefault != null) {
+                                if (syncMode == SyncRestoreMode.ADOPT && backupCategory.version < existingDefault.version) {
+                                    return@mapIndexed existingDefault.id
+                                }
+                                CategoryTable.update({ CategoryTable.id eq existingDefault.id }) {
+                                    it[version] = backupCategory.version
+                                    it[uid] = if (backupCategory.uid != 0L) backupCategory.uid else existingDefault.uid
+                                    it[lastModifiedAt] = backupCategory.lastModifiedAt
+                                    if (syncMode == SyncRestoreMode.ADOPT || backupCategory.flags != 0) {
+                                        it[flags] = backupCategory.flags
+                                    }
+                                    it[isSyncing] = true
+                                }
+                                return@mapIndexed existingDefault.id
+                            }
+                            resolvedDefaultId?.let { return@mapIndexed it }
+                            val insertedDefaultId =
+                                CategoryTable
+                                    .insertAndGetId {
+                                        it[name] = Category.DEFAULT_CATEGORY_NAME
+                                        it[order] = 0
+                                        it[isDefaultCategory] = true
+                                        it[isDefault] = true
+                                        it[version] = backupCategory.version
+                                        it[uid] = backupCategory.uid
+                                        it[lastModifiedAt] = backupCategory.lastModifiedAt
+                                        it[user] = userId
+                                        it[flags] = backupCategory.flags
+                                    }.value
+                            resolvedDefaultId = insertedDefaultId
+                            return@mapIndexed insertedDefaultId
+                        }
+
                         var dbCategory =
                             if (backupCategory.uid != 0L) {
                                 dbCategoriesByUid[backupCategory.uid]
@@ -87,7 +131,7 @@ object BackupCategoryHandler {
                             }
 
                         if (dbCategory == null) {
-                            dbCategory = dbCategoriesByName[backupCategory.name]
+                            dbCategory = dbCategoriesByName[normalizedName.lowercase()]
                         }
 
                         if (dbCategory != null) {
