@@ -188,6 +188,7 @@ object AiUpscaleService {
     const val MODEL_MANGA_COLOR_V2_FP16 = "manga-color-v2-fp16"
     const val MODEL_DDCOLOR_TINY = "ddcolor-tiny"
     const val MODEL_COLORUNET_MANGA_61M = "colorunet-manga-61m"
+    const val MODEL_MANGA_LIGHT_V6 = "manga-light-v6"
 
     private const val MANGAJANAI_CLI_TAG = "v0.11.0"
     private const val MANGAJANAI_MODELS_TAG = "3.0.0"
@@ -351,7 +352,7 @@ object AiUpscaleService {
             ),
             AiModelSpec(
                 id = MODEL_MANGA_COLOR_V2_FP16,
-                name = "Colorizer v2 FP16 (Fast)",
+                name = "Colorizer v2 FP16 (Vivid / Fast)",
                 kind = AiModelKind.COLORIZE,
                 runtime = AiModelRuntime.ONNX_WEBGPU,
                 speedTier = AiModelSpeedTier.BALANCED,
@@ -371,7 +372,7 @@ object AiUpscaleService {
                         ),
                     ),
                 license = "MIT",
-                description = "Full-precision FP16 manga colorization with vivid shading and crisp ink preservation.",
+                description = "Full-RGB FP16 manga colorization with bold vivid shading and crisp ink preservation.",
             ),
             AiModelSpec(
                 id = MODEL_DDCOLOR_TINY,
@@ -399,10 +400,10 @@ object AiUpscaleService {
             ),
             AiModelSpec(
                 id = MODEL_COLORUNET_MANGA_61M,
-                name = "ColorUNet-Manga 61M (High / Cover)",
+                name = "ColorUNet-Manga 61M (Pastel / Cover)",
                 kind = AiModelKind.COLORIZE,
                 runtime = AiModelRuntime.ONNX_WEBGPU,
-                speedTier = AiModelSpeedTier.QUALITY,
+                speedTier = AiModelSpeedTier.BALANCED,
                 scaleFactor = 1,
                 supportsModes = false,
                 usesCoverReference = true,
@@ -429,7 +430,31 @@ object AiUpscaleService {
                         ),
                     ),
                 license = "MIT",
-                description = "Uses the manga cover automatically to keep hair and outfit colors consistent across pages while keeping text pixel-exact.",
+                description = "Subtle pastel Lab tinting guided by the manga cover; keeps white paper and screentones largely untouched (best for light modern manga).",
+            ),
+            AiModelSpec(
+                id = MODEL_MANGA_LIGHT_V6,
+                name = "Manga Light V6 (High / Recommended)",
+                kind = AiModelKind.COLORIZE,
+                runtime = AiModelRuntime.ONNX_WEBGPU,
+                speedTier = AiModelSpeedTier.QUALITY,
+                scaleFactor = 1,
+                supportsModes = false,
+                usesCoverReference = false,
+                downloadSizeMb = 182,
+                minVramMb = 2048,
+                recommendedVramMb = 4096,
+                engineDirName = "ai-models/$MODEL_MANGA_LIGHT_V6",
+                onnxAssets =
+                    listOf(
+                        AiOnnxAsset(
+                            fileName = "v6_generator.onnx",
+                            downloadUrl = "https://huggingface.co/sharky172/manga-light-colorizer/resolve/main/models/v6_generator.onnx",
+                            expectedSizeBytes = 191_335_312L,
+                        ),
+                    ),
+                license = "CC-BY-NC-SA-4.0",
+                description = "FastViT + UNet V6 full-RGB manga colorizer — natural skin tones, painterly lighting, crisp white speech bubbles, and realistic backgrounds at blazing GPU speed.",
             ),
         )
 
@@ -711,12 +736,20 @@ object AiUpscaleService {
     }
 
     fun getActiveColorizeModelId(): String {
-        val saved = prefs.getString("activeColorizeModelId", MODEL_COLORUNET_MANGA_61M) ?: MODEL_COLORUNET_MANGA_61M
+        val saved = prefs.getString("activeColorizeModelId", MODEL_MANGA_LIGHT_V6) ?: MODEL_MANGA_LIGHT_V6
         if (catalogById[saved]?.kind == AiModelKind.COLORIZE && isModelInstalled(saved)) {
             return saved
         }
-        val firstInstalled = CATALOG.firstOrNull { it.kind == AiModelKind.COLORIZE && isModelInstalled(it.id) }
-        return firstInstalled?.id ?: saved
+        val preferredOrder =
+            listOf(
+                MODEL_MANGA_LIGHT_V6,
+                MODEL_MANGA_COLOR_V2_FP16,
+                MODEL_COLORUNET_MANGA_61M,
+                MODEL_DDCOLOR_TINY,
+                MODEL_MANGA_COLOR_V2_INT8,
+            )
+        val firstInstalled = preferredOrder.firstOrNull { isModelInstalled(it) }
+        return firstInstalled ?: saved
     }
 
     fun isInstalled(): Boolean = CATALOG.any { it.kind == AiModelKind.UPSCALE && isModelInstalled(it.id) }

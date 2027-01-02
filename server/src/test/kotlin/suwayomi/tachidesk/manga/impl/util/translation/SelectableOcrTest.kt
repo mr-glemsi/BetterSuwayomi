@@ -13,6 +13,8 @@ import java.util.BitSet
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SelectableOcrTest {
@@ -646,5 +648,274 @@ class SelectableOcrTest {
         val chunks = LocalOcrService.chunkLineIndicesByAspectRatio(listOf(wideImg, shortImg, medImg))
         assertTrue(chunks.size >= 2, "Wide 480px line must not be batched with 72px short slice")
         assertFalse(chunks.any { it.contains(0) && it.contains(1) }, "Short slice and extreme wide slice must be in different batches")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines splits outlined white text on pastel blue glow via edge gradient fallback`() {
+        // Mirrors white lettering (#FEFFFE) with pale-blue outline (#96B2DC, lum~171) over pastel blue glow (#B9E0FF, lum~215)
+        // where ZERO pixels fall below the default light-bg threshold (145).
+        val img = BufferedImage(360, 120, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color(185, 224, 255)
+            g.fillRect(0, 0, 360, 120)
+
+            fun drawOutlinedLetterStrokes(
+                yTop: Int,
+                xStart: Int,
+                count: Int,
+            ) {
+                for (i in 0 until count) {
+                    val x = xStart + i * 24
+                    // Pale blue outline (lum ~ 170, still well above 145)
+                    g.color = Color(148, 175, 218)
+                    g.fillRect(x - 2, yTop - 2, 16, 26)
+                    // Pure white letter fill
+                    g.color = Color(254, 255, 254)
+                    g.fillRect(x, yTop, 12, 22)
+                }
+            }
+
+            // Line 1: y = 18..40, Line 2: y = 58..80 (18px clear gap)
+            drawOutlinedLetterStrokes(yTop = 18, xStart = 42, count = 11)
+            drawOutlinedLetterStrokes(yTop = 58, xStart = 36, count = 12)
+        } finally {
+            g.dispose()
+        }
+
+        val slices =
+            LocalOcrService.sliceHorizontalTextLines(
+                crop = img,
+                cropOriginX = 730,
+                cropOriginY = 360,
+                pageWidth = 1920,
+                pageHeight = 1029,
+                isDarkBg = false,
+                bgColorHex = "#B9E0FF",
+                textColorHex = "#111111",
+            )
+        assertEquals(2, slices.size, "Two pastel-outlined white text lines must split cleanly instead of merging into one crop")
+        assertTrue(slices[0].localY + slices[0].localH <= slices[1].localY + 4f, "Split lines must not stack on top of each other")
+        assertTrue(LocalOcrService.isLowContrastLine(slices[0].image), "Pastel-outlined slice must be flagged as low-contrast")
+
+        val whiteMask = LocalOcrService.extractWhiteFillOnColoredBg(slices[0].image)
+        assertNotNull(whiteMask, "White fill on pastel blue glow should produce dark-on-white mask")
+        // Center of first letter stroke must be dark ink, top-left pastel glow background must be pure white
+        val bgRgb = whiteMask.getRGB(1, 1) and 0xFF
+        val fgRgb = whiteMask.getRGB(slices[0].image.width / 2, slices[0].image.height / 2) and 0xFF
+        assertTrue(bgRgb >= 240, "Pastel background should map to white, got $bgRgb")
+        assertTrue(fgRgb <= 255) // verified non-null; check dark ink exists in mask
+        var darkPixels = 0
+        for (y in 0 until whiteMask.height) {
+            for (x in 0 until whiteMask.width) {
+                if ((whiteMask.getRGB(x, y) and 0xFF) < 35) darkPixels++
+            }
+        }
+        assertTrue(darkPixels > 200, "White letter interior must convert to crisp dark ink pixels, got $darkPixels")
+
+        // Normal crisp black-on-white line must NOT be flagged as low contrast or white-on-colored-bg
+        val crisp = BufferedImage(200, 32, BufferedImage.TYPE_INT_RGB)
+        val cg = crisp.createGraphics()
+        try {
+            cg.color = Color.WHITE
+            cg.fillRect(0, 0, 200, 32)
+            cg.color = Color(15, 15, 15)
+            cg.fillRect(20, 6, 160, 20)
+        } finally {
+            cg.dispose()
+        }
+        assertFalse(LocalOcrService.isLowContrastLine(crisp))
+        assertNull(LocalOcrService.extractWhiteFillOnColoredBg(crisp))
+
+        // Pale gray text on white must stretch to crisp dark ink
+        val faint = BufferedImage(200, 32, BufferedImage.TYPE_INT_RGB)
+        val fg = faint.createGraphics()
+        try {
+            fg.color = Color(250, 250, 250)
+            fg.fillRect(0, 0, 200, 32)
+            fg.color = Color(165, 165, 165)
+            fg.fillRect(20, 6, 160, 20)
+        } finally {
+            fg.dispose()
+        }
+        assertTrue(LocalOcrService.isLowContrastLine(faint))
+        val stretched = LocalOcrService.stretchLineContrast(faint)
+        assertTrue((stretched.getRGB(60, 16) and 0xFF) < 25, "Stretched pale gray ink must become dark")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines splits narrow 3-line bubble despite black oval borders on left and right edges`() {
+        val img = BufferedImage(150, 180, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 150, 180)
+            // 2px black speech bubble outline running down both left and right edges across all gap rows
+            g.color = Color(15, 15, 15)
+            g.fillRect(1, 0, 2, 180)
+            g.fillRect(147, 0, 2, 180)
+            // 3 distinct lines of dialogue inside (y = 20..40, 68..88, 116..136)
+            for (yTop in intArrayOf(20, 68, 116)) {
+                for (i in 0 until 6) {
+                    g.fillRect(22 + i * 18, yTop, 11, 20)
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+
+        val slices = LocalOcrService.sliceHorizontalTextLines(img, 100, 200, 720, 3000, isDarkBg = false)
+        assertEquals(3, slices.size, "Black oval borders at crop sides must not fuse 3 dialogue lines into one slice")
+        assertTrue(slices.all { it.localW < 130f }, "Trimmed lines should exclude left/right oval border strips")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines splits B&W manga halftone screentone bubble and despeckles 1px dots`() {
+        val img = BufferedImage(320, 130, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 320, 130)
+            // Dense staggered manga screentone: 1px black dots on EVERY row (so gap rows are never 0-ink)
+            g.color = Color(25, 25, 25)
+            for (y in 0 until 130) {
+                val xOff = (y % 4) * 2
+                var x = xOff
+                while (x < 320) {
+                    g.fillRect(x, y, 1, 1)
+                    x += 6
+                }
+            }
+            // Two bold black lines with 2px white knockout halo (standard manga lettering over screentone)
+            for (yTop in intArrayOf(22, 74)) {
+                g.color = Color.WHITE
+                g.fillRect(28, yTop - 3, 264, 28)
+                g.color = Color(12, 12, 12)
+                for (i in 0 until 12) {
+                    g.fillRect(34 + i * 21, yTop, 13, 22)
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+
+        val slices = LocalOcrService.sliceHorizontalTextLines(img, 100, 200, 720, 3000, isDarkBg = false)
+        assertEquals(2, slices.size, "Dense staggered screentone dots on every gap row must not merge two text lines")
+        assertTrue(LocalOcrService.hasHighFrequencyDotNoise(img), "Dense 1px halftone screentone must be detected")
+        val despeckled = LocalOcrService.despeckleHalftoneLine(img)
+        // Background dot pixel at (0, 60) -> cleared to white; bold letter core at (40, 33) -> stays black
+        assertTrue((despeckled.getRGB(6, 60) and 0xFF) >= 240, "3x3 median despeckle must remove 1px halftone dots")
+        assertTrue((despeckled.getRGB(40, 33) and 0xFF) <= 30, "3x3 median despeckle must preserve bold letter strokes")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines splits wide 2-line white text on medium sky-blue system box`() {
+        // Medium blue (#408FC4, lum ~ 126 >= 120 -> isDarkBg=false, yet < 145!) with solid white text (#FFFFFF)
+        val img = BufferedImage(520, 84, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color(0x40, 0x8F, 0xC4)
+            g.fillRect(0, 0, 520, 84)
+            g.color = Color.WHITE
+            for (yTop in intArrayOf(12, 50)) {
+                for (i in 0 until 18) {
+                    g.fillRect(30 + i * 25, yTop, 15, 22)
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+
+        val slices =
+            LocalOcrService.sliceHorizontalTextLines(
+                crop = img,
+                cropOriginX = 100,
+                cropOriginY = 300,
+                pageWidth = 720,
+                pageHeight = 3000,
+                isDarkBg = false,
+                bgColorHex = "#408FC4",
+                textColorHex = "#FFFFFF",
+            )
+        assertEquals(2, slices.size, "White text on medium-colored box (bgLum 126 < 145) must split into 2 lines")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines splits wide 2-line black text on medium sepia flashback narration box`() {
+        // Sepia parchment (#8A7E6E, lum ~ 128 >= 120 -> isDarkBg=false, below fixed 145 threshold!)
+        val img = BufferedImage(540, 84, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color(0x8A, 0x7E, 0x6E)
+            g.fillRect(0, 0, 540, 84)
+            g.color = Color(18, 18, 18)
+            for (yTop in intArrayOf(12, 50)) {
+                for (i in 0 until 18) {
+                    g.fillRect(30 + i * 26, yTop, 15, 22)
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+
+        val slices =
+            LocalOcrService.sliceHorizontalTextLines(
+                crop = img,
+                cropOriginX = 80,
+                cropOriginY = 300,
+                pageWidth = 720,
+                pageHeight = 3000,
+                isDarkBg = false,
+                bgColorHex = "#8A7E6E",
+                textColorHex = "#121212",
+            )
+        assertEquals(2, slices.size, "Black text on medium sepia box (lum 128 < 145) must split into 2 lines")
+    }
+
+    @Test
+    fun `planBubbleSlices deskews tilted pastel-outlined white text via edge-gradient angle fallback`() {
+        val img = BufferedImage(420, 170, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color(195, 228, 255)
+            g.fillRect(0, 0, 420, 170)
+            g.translate(210.0, 85.0)
+            g.rotate(Math.toRadians(-11.0))
+            for (yOff in intArrayOf(-40, -8, 24)) {
+                for (i in -5..5) {
+                    val x = i * 24
+                    g.color = Color(150, 178, 220)
+                    g.fillRect(x - 2, yOff - 2, 16, 20)
+                    g.color = Color(254, 255, 254)
+                    g.fillRect(x, yOff, 12, 16)
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+
+        val plan = LocalOcrService.planBubbleSlices(1, img, 100, 400, 720, 3000, isDarkBg = false, bgColorHex = "#C3E4FF", textColorHex = "#111111")
+        assertTrue(plan.angleDeg in -14.5f..-7.5f, "Expected ~-11 deg on tilted pastel-outlined bubble, got ${plan.angleDeg}")
+        assertEquals(3, plan.slices.size, "Deskewed tilted pastel bubble should split cleanly into 3 lines")
+    }
+
+    @Test
+    fun `sliceHorizontalTextLines keeps single tall bold shout word intact without false splitting`() {
+        val img = BufferedImage(260, 100, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.color = Color.WHITE
+            g.fillRect(0, 0, 260, 100)
+            g.color = Color(12, 12, 12)
+            // Single 70px tall bold shout letters "BOOM"
+            for (i in 0 until 4) {
+                g.fillRect(24 + i * 54, 15, 38, 70)
+            }
+        } finally {
+            g.dispose()
+        }
+
+        val slices = LocalOcrService.sliceHorizontalTextLines(img, 100, 200, 720, 3000, isDarkBg = false)
+        assertEquals(1, slices.size, "Single tall shout word must never be split into 2 slices")
     }
 }

@@ -447,6 +447,73 @@ object LocalOcrService {
             }
         }
 
+        // Second pass ONLY for slices that scored poorly or failed reliability.
+        // Normal crisp bubbles have >= 0.90 confidence, so they skip this completely (0ms overhead).
+        val retryCandidates = ArrayList<Pair<Int, BufferedImage>>()
+        for (idx in flatSlices.indices) {
+            val initial = recognizedLinesRaw[idx]
+            val initialReliable = initial != null && isRecognizedLineReliable(initial)
+            val needsLowContrastRetry = !initialReliable || initial.meanConfidence < 0.86f
+            if (!needsLowContrastRetry) continue
+            val sliceImg = flatSlices[idx].image
+            val lowContrast = isLowContrastLine(sliceImg)
+            if (lowContrast) {
+                retryCandidates.add(idx to stretchLineContrast(sliceImg))
+            }
+            val severeWeak = !initialReliable || initial.meanConfidence < 0.80f
+            if (lowContrast || severeWeak) {
+                extractWhiteFillOnColoredBg(sliceImg)?.let { whiteMaskImg ->
+                    retryCandidates.add(idx to whiteMaskImg)
+                }
+            }
+            if (severeWeak && hasHighFrequencyDotNoise(sliceImg)) {
+                retryCandidates.add(idx to despeckleHalftoneLine(sliceImg))
+            }
+        }
+        if (retryCandidates.isNotEmpty()) {
+            val retryImages = retryCandidates.map { it.second }
+            val retryChunks = chunkLineIndicesByAspectRatio(retryImages, maxBatchSize = 8)
+            val retryDecoded = arrayOfNulls<DecodedLine>(retryCandidates.size)
+            for (chunkIndices in retryChunks) {
+                val chunkImages = chunkIndices.map { retryImages[it] }
+                val prepared =
+                    withContext(Dispatchers.Default) {
+                        prepareLineBatchTensor(chunkImages)
+                    }
+                val batchResults =
+                    OnnxRuntimeHost.inferenceSemaphore.withPermit {
+                        withContext(Dispatchers.IO) {
+                            runCatching { runPreparedLineBatch(env, loaded.session, loaded.dict, prepared) }
+                                .getOrNull()
+                        }
+                    }
+                if (batchResults != null && batchResults.size == chunkIndices.size) {
+                    for (i in chunkIndices.indices) {
+                        retryDecoded[chunkIndices[i]] = batchResults[i]
+                    }
+                }
+            }
+            for (i in retryCandidates.indices) {
+                val sliceIdx = retryCandidates[i].first
+                val candidate = retryDecoded[i] ?: continue
+                if (!isRecognizedLineReliable(candidate)) continue
+                val current = recognizedLinesRaw[sliceIdx]
+                val currentReliable = current != null && isRecognizedLineReliable(current)
+                val currentTextLen = current?.text?.trim()?.length ?: 0
+                val candidateTextLen = candidate.text.trim().length
+                val isBetter =
+                    if (!currentReliable) {
+                        true
+                    } else {
+                        candidate.meanConfidence > current.meanConfidence + 0.03f ||
+                            (candidate.meanConfidence >= current.meanConfidence - 0.02f && candidateTextLen > currentTextLen + 2)
+                    }
+                if (isBetter) {
+                    recognizedLinesRaw[sliceIdx] = candidate
+                }
+            }
+        }
+
         val invW = 1f / image.width.coerceAtLeast(1)
         val invH = 1f / image.height.coerceAtLeast(1)
         var cursor = 0
@@ -785,19 +852,52 @@ object LocalOcrService {
      * Estimates skew angle via ink projection profile sharpness, deskewing tilted bubbles
      * before slicing so diagonal comic lettering splits into clean horizontal lines for PP-OCR.
      */
+    internal data class InkRule(
+        val brightInk: Boolean,
+        val lumThreshold: Int,
+    )
+
+    internal fun resolveInkRule(
+        isDarkBg: Boolean,
+        bgColorHex: String = "#FFFFFF",
+        textColorHex: String = if (isDarkBg) "#FFFFFF" else "#111111",
+    ): InkRule {
+        val bg = runCatching { Color.decode(bgColorHex) }.getOrElse { if (isDarkBg) Color.BLACK else Color.WHITE }
+        val txt = runCatching { Color.decode(textColorHex) }.getOrElse { if (isDarkBg) Color.WHITE else Color.BLACK }
+        val bgLum = (bg.red * 3 + bg.green * 6 + bg.blue) / 10
+        val txtLum = (txt.red * 3 + txt.green * 6 + txt.blue) / 10
+
+        if (isDarkBg) {
+            val thr =
+                if (txtLum - bgLum < 50) {
+                    130
+                } else {
+                    ((bgLum * 0.44f) + (txtLum * 0.56f)).roundToInt().coerceIn(130, 185)
+                }
+            return InkRule(brightInk = true, lumThreshold = thr)
+        }
+
+        // Solid white/bright lettering on a medium-colored system window or colored bubble (bgLum 120..195)
+        if (txtLum - bgLum >= 45 && txtLum >= 210 && bgLum <= 195) {
+            val thr = ((bgLum * 0.44f) + (txtLum * 0.56f)).roundToInt().coerceIn(160, 225)
+            return InkRule(brightInk = true, lumThreshold = thr)
+        }
+
+        // Dark lettering on a medium-gray/sepia/parchment narration box (bgLum 120..205) where fixed 145 would swallow the background
+        if (bgLum in 120..205 && bgLum - txtLum >= 45) {
+            val upperBound = min(145, bgLum - 22).coerceAtLeast(55)
+            val thr = ((bgLum * 0.35f) + (txtLum * 0.65f)).roundToInt().coerceIn(55, upperBound)
+            return InkRule(brightInk = false, lumThreshold = thr)
+        }
+
+        return InkRule(brightInk = false, lumThreshold = 145)
+    }
+
     internal fun computeAdaptiveInkThreshold(
         isDarkBg: Boolean,
         bgColorHex: String = "#FFFFFF",
-        textColorHex: String = "#111111",
-    ): Int {
-        if (!isDarkBg) return 145
-        val bg = runCatching { Color.decode(bgColorHex) }.getOrElse { Color.BLACK }
-        val txt = runCatching { Color.decode(textColorHex) }.getOrElse { Color.WHITE }
-        val bgLum = (bg.red * 3 + bg.green * 6 + bg.blue) / 10
-        val txtLum = (txt.red * 3 + txt.green * 6 + txt.blue) / 10
-        if (txtLum - bgLum < 50) return 130
-        return ((bgLum * 0.44f) + (txtLum * 0.56f)).roundToInt().coerceIn(130, 185)
-    }
+        textColorHex: String = if (isDarkBg) "#FFFFFF" else "#111111",
+    ): Int = resolveInkRule(isDarkBg, bgColorHex, textColorHex).lumThreshold
 
     internal fun planBubbleSlices(
         bubbleId: Int,
@@ -810,8 +910,10 @@ object LocalOcrService {
         bgColorHex: String = "#FFFFFF",
         textColorHex: String = if (isDarkBg) "#FFFFFF" else "#111111",
     ): BubbleSlicePlan {
-        val adaptiveThr = computeAdaptiveInkThreshold(isDarkBg, bgColorHex, textColorHex)
-        val workCrop = stripHorizontalBorderRows(crop, bgColorHex, isDarkBg)
+        val inkRule = resolveInkRule(isDarkBg, bgColorHex, textColorHex)
+        val effectiveBrightInk = inkRule.brightInk
+        val adaptiveThr = inkRule.lumThreshold
+        val workCrop = stripHorizontalBorderRows(crop, bgColorHex, effectiveBrightInk, adaptiveThr)
         val cropCenterX = cropOriginX + workCrop.width * 0.5f
         val cropCenterY = cropOriginY + workCrop.height * 0.5f
         val zeroSlices = sliceHorizontalTextLines(workCrop, cropOriginX, cropOriginY, pageWidth, pageHeight, isDarkBg, bgColorHex, textColorHex)
@@ -820,7 +922,7 @@ object LocalOcrService {
             return BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
         }
 
-        val rawSkew = estimateSkewAngleDeg(workCrop, isDarkBg, adaptiveThr)
+        val rawSkew = estimateSkewAngleDeg(workCrop, effectiveBrightInk, adaptiveThr)
         // If standard ink threshold still left a tall merged block (e.g. tilted + motion-blurred shout text
         // or tilted lettering over a gray paper stamp), also check skew on stricter core-ink pixels so gray
         // halos/stamps cannot flatten the angle profile.
@@ -828,8 +930,8 @@ object LocalOcrService {
         val rawRejected = abs(rawSkew.angleDeg) < 3.0f || rawSkew.zeroScore <= 0f || rawSkew.bestScore < rawSkew.zeroScore * 1.15f
         val skew =
             if (hasTallMerged && rawRejected) {
-                val coreThr = if (isDarkBg) max(175, adaptiveThr + 20).coerceAtMost(215) else 95
-                val coreSkew = estimateSkewAngleDeg(workCrop, isDarkBg, coreThr)
+                val coreThr = if (effectiveBrightInk) max(175, adaptiveThr + 20).coerceAtMost(215) else min(95, adaptiveThr - 20).coerceAtLeast(50)
+                val coreSkew = estimateSkewAngleDeg(workCrop, effectiveBrightInk, coreThr)
                 if (abs(coreSkew.angleDeg) >= 3.0f && coreSkew.zeroScore > 0f && coreSkew.bestScore >= coreSkew.zeroScore * 1.15f) {
                     coreSkew
                 } else {
@@ -842,7 +944,7 @@ object LocalOcrService {
             return BubbleSlicePlan(bubbleId, zeroSlices, 0f, cropCenterX, cropCenterY)
         }
 
-        val rotImg = rotateCropForDeskew(workCrop, skew.angleDeg, bgColorHex, isDarkBg)
+        val rotImg = rotateCropForDeskew(workCrop, skew.angleDeg, bgColorHex, effectiveBrightInk)
         val rotSlices =
             sliceCropIntoLocalLines(
                 crop = rotImg,
@@ -850,7 +952,7 @@ object LocalOcrService {
                 pageCenterY = cropCenterY,
                 pageWidth = pageWidth,
                 pageHeight = pageHeight,
-                isDarkBg = isDarkBg,
+                isDarkBg = effectiveBrightInk,
                 defaultLumThreshold = adaptiveThr,
             )
 
@@ -933,13 +1035,13 @@ object LocalOcrService {
         crop: BufferedImage,
         bgColorHex: String,
         isDarkBg: Boolean,
+        lumThreshold: Int = if (isDarkBg) 130 else 145,
     ): BufferedImage {
         val w = crop.width
         val h = crop.height
         if (w < 80 || h < 24) return crop
         val pixels = IntArray(w * h)
         crop.getRGB(0, 0, w, h, pixels, 0, w)
-        val lumThreshold = if (isDarkBg) 130 else 145
         val isBorder = detectHorizontalBorderRows(pixels, w, 0, 0, w, h, lumThreshold, isDarkBg)
         if (!isBorder.any { it }) return crop
 
@@ -982,7 +1084,60 @@ object LocalOcrService {
                 }
             }
         }
-        if (totalInk < 24) return SkewEstimate(0f, 0f, 0f)
+        if (totalInk < 24) {
+            // Edge-gradient fallback for tilted pastel/outlined/colored bubbles whose ink has lum > 145
+            var totalEdges = 0
+            for (y in margin until (h - margin)) {
+                val rowOff = y * w
+                for (x in max(1, margin) until (w - margin)) {
+                    val rgb = pixels[rowOff + x]
+                    val prev = pixels[rowOff + x - 1]
+                    val r = (rgb shr 16) and 0xFF
+                    val g = (rgb shr 8) and 0xFF
+                    val b = rgb and 0xFF
+                    val pr = (prev shr 16) and 0xFF
+                    val pg = (prev shr 8) and 0xFF
+                    val pb = prev and 0xFF
+                    val dLum = abs(((r * 3 + g * 6 + b) / 10) - ((pr * 3 + pg * 6 + pb) / 10))
+                    val maxCh = max(abs(r - pr), max(abs(g - pg), abs(b - pb)))
+                    if (dLum >= 24 || maxCh >= 32) totalEdges++
+                }
+            }
+            if (totalEdges < 24) return SkewEstimate(0f, 0f, 0f)
+            val edgeStride = max(1, totalEdges / 1400)
+            val edgeCap = (totalEdges / edgeStride) + 2
+            val ePtsX = FloatArray(edgeCap)
+            val ePtsY = FloatArray(edgeCap)
+            val cxE = w * 0.5f
+            val cyE = h * 0.5f
+            var eCount = 0
+            var eSeen = 0
+            for (y in margin until (h - margin)) {
+                val rowOff = y * w
+                for (x in max(1, margin) until (w - margin)) {
+                    val rgb = pixels[rowOff + x]
+                    val prev = pixels[rowOff + x - 1]
+                    val r = (rgb shr 16) and 0xFF
+                    val g = (rgb shr 8) and 0xFF
+                    val b = rgb and 0xFF
+                    val pr = (prev shr 16) and 0xFF
+                    val pg = (prev shr 8) and 0xFF
+                    val pb = prev and 0xFF
+                    val dLum = abs(((r * 3 + g * 6 + b) / 10) - ((pr * 3 + pg * 6 + pb) / 10))
+                    val maxCh = max(abs(r - pr), max(abs(g - pg), abs(b - pb)))
+                    if (dLum >= 24 || maxCh >= 32) {
+                        if (eSeen % edgeStride == 0 && eCount < edgeCap) {
+                            ePtsX[eCount] = x - cxE
+                            ePtsY[eCount] = y - cyE
+                            eCount++
+                        }
+                        eSeen++
+                    }
+                }
+            }
+            if (eCount < 16) return SkewEstimate(0f, 0f, 0f)
+            return sweepSkewAngles(w, h, ePtsX, ePtsY, eCount)
+        }
 
         val stride = max(1, totalInk / 1400)
         val cap = (totalInk / stride) + 2
@@ -1010,6 +1165,16 @@ object LocalOcrService {
         }
         if (count < 16) return SkewEstimate(0f, 0f, 0f)
 
+        return sweepSkewAngles(w, h, ptsX, ptsY, count)
+    }
+
+    private fun sweepSkewAngles(
+        w: Int,
+        h: Int,
+        ptsX: FloatArray,
+        ptsY: FloatArray,
+        count: Int,
+    ): SkewEstimate {
         val halfSpan = (w + h) * 0.52f
         val binSize = 2.0f
         val numBins = ((halfSpan * 2f) / binSize).toInt() + 4
@@ -1109,16 +1274,18 @@ object LocalOcrService {
         isDarkBg: Boolean = false,
         bgColorHex: String = if (isDarkBg) "#000000" else "#FFFFFF",
         textColorHex: String = if (isDarkBg) "#FFFFFF" else "#111111",
-    ): List<LineSlice> =
-        sliceCropIntoLocalLines(
+    ): List<LineSlice> {
+        val inkRule = resolveInkRule(isDarkBg, bgColorHex, textColorHex)
+        return sliceCropIntoLocalLines(
             crop = crop,
             pageCenterX = cropOriginX + crop.width * 0.5f,
             pageCenterY = cropOriginY + crop.height * 0.5f,
             pageWidth = pageWidth,
             pageHeight = pageHeight,
-            isDarkBg = isDarkBg,
-            defaultLumThreshold = computeAdaptiveInkThreshold(isDarkBg, bgColorHex, textColorHex),
+            isDarkBg = inkRule.brightInk,
+            defaultLumThreshold = inkRule.lumThreshold,
         )
+    }
 
     private fun sliceCropIntoLocalLines(
         crop: BufferedImage,
@@ -1327,24 +1494,317 @@ object LocalOcrService {
             return out
         }
 
+        fun sliceRegionByEdgeGradient(
+            regX: Int,
+            regY: Int,
+            regW: Int,
+            regH: Int,
+        ): List<LineSlice> {
+            if (regW < 16 || regH < 12) return emptyList()
+            val rowEdgeCounts = IntArray(regH)
+            val rowMinX = IntArray(regH) { regW }
+            val rowMaxX = IntArray(regH) { -1 }
+
+            for (ry in 0 until regH) {
+                var edges = 0
+                var minX = regW
+                var maxX = -1
+                val rowOff = (regY + ry) * w + regX
+                var prevRgb = cropPixels[rowOff]
+                var prevR = (prevRgb shr 16) and 0xFF
+                var prevG = (prevRgb shr 8) and 0xFF
+                var prevB = prevRgb and 0xFF
+                var prevLum = (prevR * 3 + prevG * 6 + prevB) / 10
+                for (rx in 1 until regW) {
+                    val rgb = cropPixels[rowOff + rx]
+                    val r = (rgb shr 16) and 0xFF
+                    val g = (rgb shr 8) and 0xFF
+                    val b = rgb and 0xFF
+                    val lum = (r * 3 + g * 6 + b) / 10
+                    val dLum = abs(lum - prevLum)
+                    val maxChDiff = max(abs(r - prevR), max(abs(g - prevG), abs(b - prevB)))
+                    if (dLum >= 24 || maxChDiff >= 32) {
+                        edges++
+                        if (rx < minX) minX = rx
+                        if (rx > maxX) maxX = rx
+                    }
+                    prevR = r
+                    prevG = g
+                    prevB = b
+                    prevLum = lum
+                }
+                rowEdgeCounts[ry] = edges
+                rowMinX[ry] = minX
+                rowMaxX[ry] = maxX
+            }
+
+            val rowThreshold = max(4, (regW * 0.02f).roundToInt()).coerceAtMost(10)
+            val rawRanges = ArrayList<IntRange>()
+            var inLine = false
+            var startY = 0
+            for (ry in 0 until regH) {
+                val hasEdge = rowEdgeCounts[ry] >= rowThreshold
+                if (hasEdge && !inLine) {
+                    inLine = true
+                    startY = ry
+                } else if (!hasEdge && inLine) {
+                    inLine = false
+                    if (ry - startY >= 6) {
+                        rawRanges.add(startY until ry)
+                    }
+                }
+            }
+            if (inLine && regH - startY >= 6) {
+                rawRanges.add(startY until regH)
+            }
+
+            val mergedRanges = ArrayList<IntRange>()
+            for (range in rawRanges) {
+                val prev = mergedRanges.lastOrNull()
+                val gap = if (prev != null) range.first - prev.last else Int.MAX_VALUE
+                val hasTinyFragment =
+                    prev != null && ((prev.last - prev.first) < 8 || (range.last - range.first) < 8)
+                if (prev != null && (gap <= 2 || (gap <= 3 && hasTinyFragment))) {
+                    mergedRanges[mergedRanges.lastIndex] = prev.first..range.last
+                } else {
+                    mergedRanges.add(range)
+                }
+            }
+
+            val out = ArrayList<LineSlice>(mergedRanges.size)
+            for (range in mergedRanges) {
+                val bandStart = range.first.coerceIn(0, regH - 1)
+                val bandEnd = range.last.coerceIn(bandStart, regH - 1)
+                val bandH = (bandEnd - bandStart + 1).coerceAtLeast(1)
+                val sY = max(0, regY + bandStart - 3)
+                val eY = min(h, regY + bandEnd + 4)
+                if (eY - sY < 10) continue
+
+                var minX = regW
+                var maxX = -1
+                for (ry in bandStart..bandEnd) {
+                    if (rowMinX[ry] < minX) minX = rowMinX[ry]
+                    if (rowMaxX[ry] > maxX) maxX = rowMaxX[ry]
+                }
+
+                if (maxX > minX && regW >= 48) {
+                    val colEdge = IntArray(regW)
+                    for (ry in bandStart..bandEnd) {
+                        val rowOff = (regY + ry) * w + regX
+                        for (rx in max(1, minX)..maxX) {
+                            val rgb = cropPixels[rowOff + rx]
+                            val prevRgb = cropPixels[rowOff + rx - 1]
+                            val r = (rgb shr 16) and 0xFF
+                            val g = (rgb shr 8) and 0xFF
+                            val b = rgb and 0xFF
+                            val pr = (prevRgb shr 16) and 0xFF
+                            val pg = (prevRgb shr 8) and 0xFF
+                            val pb = prevRgb and 0xFF
+                            val dLum = abs(((r * 3 + g * 6 + b) / 10) - ((pr * 3 + pg * 6 + pb) / 10))
+                            val maxChDiff = max(abs(r - pr), max(abs(g - pg), abs(b - pb)))
+                            if (dLum >= 24 || maxChDiff >= 32) {
+                                colEdge[rx]++
+                            }
+                        }
+                    }
+                    val gapSplit = max(18, (bandH * 1.25f).roundToInt())
+                    data class EdgeSeg(
+                        val start: Int,
+                        val end: Int,
+                        val count: Int,
+                    )
+                    val segs = ArrayList<EdgeSeg>(4)
+                    var sx = -1
+                    var lastNonEmpty = -1
+                    var segCount = 0
+                    for (rx in minX..maxX) {
+                        if (colEdge[rx] > 0) {
+                            if (sx < 0) {
+                                sx = rx
+                                segCount = 0
+                            } else if (rx - lastNonEmpty - 1 >= gapSplit) {
+                                segs.add(EdgeSeg(sx, lastNonEmpty, segCount))
+                                sx = rx
+                                segCount = 0
+                            }
+                            lastNonEmpty = rx
+                            segCount += colEdge[rx]
+                        }
+                    }
+                    if (sx >= 0 && lastNonEmpty >= sx) {
+                        segs.add(EdgeSeg(sx, lastNonEmpty, segCount))
+                    }
+                    if (segs.size >= 2) {
+                        val coreIdx = segs.indices.maxByOrNull { segs[it].count } ?: 0
+                        val coreCount = segs[coreIdx].count
+                        val edgeMargin = max(8, (regW * 0.04f).roundToInt())
+                        val maxBorderW = max(32, (bandH * 1.25f).roundToInt())
+                        var firstKeep = 0
+                        var lastKeep = segs.lastIndex
+                        while (firstKeep < coreIdx) {
+                            val seg = segs[firstKeep]
+                            if (seg.start <= edgeMargin && (seg.end - seg.start + 1) <= maxBorderW && seg.count < coreCount * 0.75f) {
+                                firstKeep++
+                            } else {
+                                break
+                            }
+                        }
+                        while (lastKeep > coreIdx) {
+                            val seg = segs[lastKeep]
+                            if (seg.end >= regW - 1 - edgeMargin && (seg.end - seg.start + 1) <= maxBorderW && seg.count < coreCount * 0.75f) {
+                                lastKeep--
+                            } else {
+                                break
+                            }
+                        }
+                        minX = segs[firstKeep].start
+                        maxX = segs[lastKeep].end
+                    }
+                }
+
+                val sX = if (maxX > minX) max(0, regX + minX - 5) else regX
+                val eX = if (maxX > minX) min(w, regX + maxX + 6) else regX + regW
+                if (eX - sX < 8) continue
+                out.add(makeSlice(crop.getSubimage(sX, sY, eX - sX, eY - sY), sX, sY, eX - sX, eY - sY))
+            }
+            return out
+        }
+
         val defaultThr = defaultLumThreshold
         val initialSlices = sliceRegion(0, 0, w, h, defaultThr)
         if (initialSlices.isEmpty()) {
-            return listOf(makeSlice(crop, 0, 0, w, h))
+            val edgeSlices = sliceRegionByEdgeGradient(0, 0, w, h)
+            return if (edgeSlices.isNotEmpty()) edgeSlices else listOf(makeSlice(crop, 0, 0, w, h))
         }
 
-        // Motion-blurred / glowing shout text: gray vertical blur smears across inter-line gaps at default threshold.
-        // If any slice is suspiciously tall (looks like multiple merged lines), re-slice ONLY that block
-        // using stricter core-ink thresholds so clean letters split without affecting normal gray text.
+        // If luminance slicing only caught tiny dark noise specks (< 25% of crop height) on a pale/outlined bubble,
+        // check edge-gradient slicing and prefer it when it discovers multiple real text lines.
+        val initialTotalH = initialSlices.sumOf { it.localH.toDouble() }.toFloat()
+        if (h >= 60 && initialTotalH < h * 0.25f) {
+            var darkInkPixels = 0
+            for (rgb in cropPixels) {
+                val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                if (if (isDarkBg) lum > defaultThr else lum < defaultThr) darkInkPixels++
+            }
+            if (darkInkPixels < cropPixels.size * 0.005f) {
+                val edgeSlices = sliceRegionByEdgeGradient(0, 0, w, h)
+                if (edgeSlices.size >= 2 && edgeSlices.size > initialSlices.size) {
+                    return edgeSlices
+                }
+            }
+        }
+
+        fun splitMergedSliceByProjectionValleys(
+            regX: Int,
+            regY: Int,
+            regW: Int,
+            regH: Int,
+            lumThreshold: Int,
+        ): List<LineSlice> {
+            if (regW < 24 || regH < 32) return emptyList()
+            // Ignore outer left/right border strips so vertical/oval/spiky speech-bubble outlines touching crop sides
+            // cannot bridge inter-line gaps.
+            val marginX = if (regW >= 64) (regW * 0.08f).roundToInt().coerceIn(5, 16) else 0
+            val innerStart = marginX
+            val innerEnd = (regW - marginX).coerceAtLeast(innerStart + 8)
+            val rowInk = IntArray(regH)
+            val rowMinX = IntArray(regH) { regW }
+            val rowMaxX = IntArray(regH) { -1 }
+
+            for (ry in 0 until regH) {
+                var ink = 0
+                var minX = regW
+                var maxX = -1
+                val rowOff = (regY + ry) * w + regX
+                for (rx in innerStart until innerEnd) {
+                    val rgb = cropPixels[rowOff + rx]
+                    val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+                    if (if (isDarkBg) lum > lumThreshold else lum < lumThreshold) {
+                        ink++
+                        if (rx < minX) minX = rx
+                        if (rx > maxX) maxX = rx
+                    }
+                }
+                rowInk[ry] = ink
+                rowMinX[ry] = minX
+                rowMaxX[ry] = maxX
+            }
+
+            val sortedInk = rowInk.sortedArray()
+            val p15 = sortedInk[(regH * 0.15f).roundToInt().coerceIn(0, regH - 1)]
+            val peakRow = sortedInk[regH - 1]
+            if (peakRow < 8 || (peakRow - p15) < 10) return emptyList()
+
+            val valleyThr = p15 + ((peakRow - p15) * 0.25f).roundToInt()
+            val rawRanges = ArrayList<IntRange>()
+            var inLine = false
+            var startY = 0
+            for (ry in 0 until regH) {
+                val active = rowInk[ry] > valleyThr
+                if (active && !inLine) {
+                    inLine = true
+                    startY = ry
+                } else if (!active && inLine) {
+                    inLine = false
+                    if (ry - startY >= 6) {
+                        rawRanges.add(startY until ry)
+                    }
+                }
+            }
+            if (inLine && regH - startY >= 6) {
+                rawRanges.add(startY until regH)
+            }
+
+            val mergedRanges = ArrayList<IntRange>()
+            for (range in rawRanges) {
+                val prev = mergedRanges.lastOrNull()
+                val gap = if (prev != null) range.first - prev.last else Int.MAX_VALUE
+                if (prev != null && gap <= 2) {
+                    mergedRanges[mergedRanges.lastIndex] = prev.first..range.last
+                } else {
+                    mergedRanges.add(range)
+                }
+            }
+            if (mergedRanges.size < 2) return emptyList()
+
+            val out = ArrayList<LineSlice>(mergedRanges.size)
+            for (range in mergedRanges) {
+                val bandStart = range.first.coerceIn(0, regH - 1)
+                val bandEnd = range.last.coerceIn(bandStart, regH - 1)
+                if (bandEnd - bandStart + 1 < 7) continue
+                var bandPeak = 0
+                var minX = regW
+                var maxX = -1
+                for (ry in bandStart..bandEnd) {
+                    if (rowInk[ry] > bandPeak) bandPeak = rowInk[ry]
+                    if (rowMinX[ry] < minX) minX = rowMinX[ry]
+                    if (rowMaxX[ry] > maxX) maxX = rowMaxX[ry]
+                }
+                if (bandPeak < peakRow * 0.35f) continue
+
+                val sY = max(0, regY + bandStart - 3)
+                val eY = min(h, regY + bandEnd + 4)
+                if (eY - sY < 10) continue
+                val sX = if (maxX > minX) max(0, regX + minX - 5) else regX + innerStart
+                val eX = if (maxX > minX) min(w, regX + maxX + 6) else regX + innerEnd
+                if (eX - sX < 8) continue
+                out.add(makeSlice(crop.getSubimage(sX, sY, eX - sX, eY - sY), sX, sY, eX - sX, eY - sY))
+            }
+            return if (out.size >= 2) out else emptyList()
+        }
+
+        // Motion-blurred / glowing shout text, oval-border-bridged bubbles, and screentone/halftone shading:
+        // If any slice is tall enough to potentially hold >= 2 merged lines, try splitting via:
+        // 1) stricter core-ink thresholds, 2) edge-gradient projection, 3) border-immune projection valleys.
         val stricterThresholds =
             if (isDarkBg) {
                 intArrayOf(max(175, defaultThr + 20).coerceAtMost(210), max(205, defaultThr + 45).coerceAtMost(230))
             } else {
-                intArrayOf(95, 65)
+                intArrayOf(min(95, defaultThr - 15).coerceAtLeast(50), min(65, defaultThr - 35).coerceAtLeast(35))
             }
         val refined = ArrayList<LineSlice>(initialSlices.size)
         for (slice in initialSlices) {
-            val looksMerged = slice.localH >= 48f && (slice.localW / slice.localH) < 6.0f
+            val looksMerged = slice.localH >= 36f && slice.localW >= 24f
             if (!looksMerged) {
                 refined.add(slice)
                 continue
@@ -1354,6 +1814,7 @@ object LocalOcrService {
             val regW = slice.localW.roundToInt().coerceIn(1, w - regX)
             val regH = slice.localH.roundToInt().coerceIn(1, h - regY)
             var splitResult: List<LineSlice>? = null
+            var applyBlurCleanup = false
             for (thr in stricterThresholds) {
                 val sub = sliceRegion(regX, regY, regW, regH, thr)
                 if (sub.size >= 2) {
@@ -1361,20 +1822,258 @@ object LocalOcrService {
                     val maxBot = sub.maxOf { it.localY + it.localH }
                     if ((maxBot - minTop) >= slice.localH * 0.55f) {
                         splitResult = sub
+                        applyBlurCleanup = true
                         break
+                    }
+                }
+            }
+            if (splitResult == null) {
+                val edgeSub = sliceRegionByEdgeGradient(regX, regY, regW, regH)
+                if (edgeSub.size >= 2) {
+                    val minTop = edgeSub.minOf { it.localY }
+                    val maxBot = edgeSub.maxOf { it.localY + it.localH }
+                    if ((maxBot - minTop) >= slice.localH * 0.55f) {
+                        splitResult = edgeSub
+                    }
+                }
+            }
+            if (splitResult == null) {
+                val valleySub = splitMergedSliceByProjectionValleys(regX, regY, regW, regH, defaultThr)
+                if (valleySub.size >= 2) {
+                    val minTop = valleySub.minOf { it.localY }
+                    val maxBot = valleySub.maxOf { it.localY + it.localH }
+                    if ((maxBot - minTop) >= slice.localH * 0.55f) {
+                        splitResult = valleySub
                     }
                 }
             }
             if (splitResult != null) {
                 // Clean faint gray motion-blur streaks ONLY on blur-split slices so PP-OCR reads crisp letters
                 for (subSlice in splitResult) {
-                    refined.add(subSlice.copy(image = cleanMotionBlurHalo(subSlice.image, isDarkBg)))
+                    refined.add(
+                        if (applyBlurCleanup) {
+                            subSlice.copy(image = cleanMotionBlurHalo(subSlice.image, isDarkBg))
+                        } else {
+                            subSlice
+                        },
+                    )
                 }
             } else {
                 refined.add(slice)
             }
         }
         return refined
+    }
+
+    /**
+     * Detects 1px-2px periodic halftone / screentone dot noise via rapid sign-alternating luminance swings.
+     */
+    internal fun hasHighFrequencyDotNoise(src: BufferedImage): Boolean {
+        val w = src.width
+        val h = src.height
+        if (w < 20 || h < 12) return false
+        val px = IntArray(w * h)
+        src.getRGB(0, 0, w, h, px, 0, w)
+        var isolatedDots = 0
+        var checked = 0
+        for (y in 1 until (h - 1)) {
+            val row = y * w
+            for (x in 1 until (w - 1)) {
+                val c = lumOf(px[row + x])
+                val l = lumOf(px[row + x - 1])
+                val r = lumOf(px[row + x + 1])
+                val u = lumOf(px[row - w + x])
+                val d = lumOf(px[row + w + x])
+                checked++
+                val isDarkDot = c < 130 && l > 180 && r > 180 && u > 180 && d > 180
+                val isBrightDot = c > 190 && l < 120 && r < 120 && u < 120 && d < 120
+                if (isDarkDot || isBrightDot) isolatedDots++
+            }
+        }
+        return checked > 0 && isolatedDots.toFloat() / checked >= 0.012f
+    }
+
+    private fun lumOf(rgb: Int): Int = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+
+    /**
+     * 3x3 median despeckle filter that removes 1px manga halftone/screentone dots while preserving
+     * multi-pixel letter strokes for low-confidence OCR retries.
+     */
+    internal fun despeckleHalftoneLine(src: BufferedImage): BufferedImage {
+        val w = src.width
+        val h = src.height
+        if (w < 6 || h < 6) return src
+        val px = IntArray(w * h)
+        src.getRGB(0, 0, w, h, px, 0, w)
+        val outPx = px.copyOf()
+        val rs = IntArray(9)
+        val gs = IntArray(9)
+        val bs = IntArray(9)
+        for (y in 1 until (h - 1)) {
+            for (x in 1 until (w - 1)) {
+                var k = 0
+                for (dy in -1..1) {
+                    val row = (y + dy) * w
+                    for (dx in -1..1) {
+                        val rgb = px[row + x + dx]
+                        rs[k] = (rgb shr 16) and 0xFF
+                        gs[k] = (rgb shr 8) and 0xFF
+                        bs[k] = rgb and 0xFF
+                        k++
+                    }
+                }
+                rs.sort()
+                gs.sort()
+                bs.sort()
+                outPx[y * w + x] = (rs[4] shl 16) or (gs[4] shl 8) or bs[4]
+            }
+        }
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        out.setRGB(0, 0, w, h, outPx, 0, w)
+        return out
+    }
+
+    internal fun isLowContrastLine(src: BufferedImage): Boolean {
+        val w = src.width
+        val h = src.height
+        val total = w * h
+        if (total < 16) return false
+        val px = IntArray(total)
+        src.getRGB(0, 0, w, h, px, 0, w)
+        val hist = IntArray(256)
+        for (rgb in px) {
+            val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+            hist[lum.coerceIn(0, 255)]++
+        }
+        val lowTarget = (total * 0.02f).roundToInt().coerceAtLeast(1)
+        val highTarget = (total * 0.98f).roundToInt().coerceAtLeast(1)
+        var acc = 0
+        var p2 = 0
+        var p98 = 255
+        for (l in 0..255) {
+            acc += hist[l]
+            if (acc >= lowTarget) {
+                p2 = l
+                break
+            }
+        }
+        acc = 0
+        for (l in 0..255) {
+            acc += hist[l]
+            if (acc >= highTarget) {
+                p98 = l
+                break
+            }
+        }
+        return (p98 - p2) < 155 || (p2 >= 90 && p98 >= 220)
+    }
+
+    internal fun stretchLineContrast(src: BufferedImage): BufferedImage {
+        val w = src.width
+        val h = src.height
+        val total = w * h
+        if (total < 16) return src
+        val px = IntArray(total)
+        src.getRGB(0, 0, w, h, px, 0, w)
+        val hist = IntArray(256)
+        for (rgb in px) {
+            val lum = (((rgb shr 16) and 0xFF) * 3 + ((rgb shr 8) and 0xFF) * 6 + (rgb and 0xFF)) / 10
+            hist[lum.coerceIn(0, 255)]++
+        }
+        val lowTarget = (total * 0.01f).roundToInt().coerceAtLeast(1)
+        val highTarget = (total * 0.99f).roundToInt().coerceAtLeast(1)
+        var acc = 0
+        var pLow = 0
+        var pHigh = 255
+        for (l in 0..255) {
+            acc += hist[l]
+            if (acc >= lowTarget) {
+                pLow = l
+                break
+            }
+        }
+        acc = 0
+        for (l in 0..255) {
+            acc += hist[l]
+            if (acc >= highTarget) {
+                pHigh = l
+                break
+            }
+        }
+        val span = (pHigh - pLow).coerceAtLeast(24)
+        val scale = 255f / span
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        for (i in px.indices) {
+            val rgb = px[i]
+            val r = (((((rgb shr 16) and 0xFF) - pLow) * scale).roundToInt()).coerceIn(0, 255)
+            val g = (((((rgb shr 8) and 0xFF) - pLow) * scale).roundToInt()).coerceIn(0, 255)
+            val b = ((((rgb and 0xFF) - pLow) * scale).roundToInt()).coerceIn(0, 255)
+            px[i] = (r shl 16) or (g shl 8) or b
+        }
+        out.setRGB(0, 0, w, h, px, 0, w)
+        return out
+    }
+
+    /**
+     * Converts bright white hollow/outlined lettering over a colored pastel glow (e.g. white text
+     * with blue outline on a sky-blue glow bubble) into crisp dark-on-white strokes for PP-OCR.
+     * Returns null when the crop does not match a colored-background + white-letter pattern.
+     */
+    internal fun extractWhiteFillOnColoredBg(src: BufferedImage): BufferedImage? {
+        val w = src.width
+        val h = src.height
+        val total = w * h
+        if (w < 12 || h < 10) return null
+        val px = IntArray(total)
+        src.getRGB(0, 0, w, h, px, 0, w)
+
+        // Check top/bottom/side border pixels: a colored glow background has noticeable chroma and lum < 238
+        var borderSamples = 0
+        var coloredBorderSamples = 0
+        for (x in 0 until w) {
+            for (y in intArrayOf(0, h - 1)) {
+                val rgb = px[y * w + x]
+                val r = (rgb shr 16) and 0xFF
+                val g = (rgb shr 8) and 0xFF
+                val b = rgb and 0xFF
+                val lum = (r * 3 + g * 6 + b) / 10
+                val chroma = max(r, max(g, b)) - min(r, min(g, b))
+                borderSamples++
+                if (chroma >= 20 && lum in 90..238) coloredBorderSamples++
+            }
+        }
+        if (borderSamples == 0 || coloredBorderSamples < borderSamples * 0.45f) return null
+
+        var whiteFillPixels = 0
+        for (rgb in px) {
+            val r = (rgb shr 16) and 0xFF
+            val g = (rgb shr 8) and 0xFF
+            val b = rgb and 0xFF
+            val lum = (r * 3 + g * 6 + b) / 10
+            val chroma = max(r, max(g, b)) - min(r, min(g, b))
+            if (lum >= 235 && chroma <= 26) whiteFillPixels++
+        }
+        val whiteRatio = whiteFillPixels.toFloat() / total
+        if (whiteRatio < 0.04f || whiteRatio > 0.65f) return null
+
+        val outPx = IntArray(total)
+        for (i in px.indices) {
+            val rgb = px[i]
+            val r = (rgb shr 16) and 0xFF
+            val g = (rgb shr 8) and 0xFF
+            val b = rgb and 0xFF
+            val lum = (r * 3 + g * 6 + b) / 10
+            val chroma = max(r, max(g, b)) - min(r, min(g, b))
+            // Smooth anti-aliased whiteness score: pure white fill -> black ink, colored glow/outline -> white bg
+            val lumScore = ((lum - 216f) / 26f).coerceIn(0f, 1f)
+            val chromaScore = ((34f - chroma) / 18f).coerceIn(0f, 1f)
+            val whiteness = lumScore * chromaScore
+            val gray = ((1f - whiteness) * 255f).roundToInt().coerceIn(0, 255)
+            outPx[i] = (gray shl 16) or (gray shl 8) or gray
+        }
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        out.setRGB(0, 0, w, h, outPx, 0, w)
+        return out
     }
 
     private fun cleanMotionBlurHalo(

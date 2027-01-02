@@ -85,7 +85,13 @@ object AiColorizeService {
 
     private const val MAX_COLORIZE_RAM_CACHE_BYTES = 128L * 1024L * 1024L
     private const val MAX_COLORUNET_GRAY_LONG_SIDE = 2200
+    private const val MANGA_LIGHT_V6_SIDE = 512
     private const val COLORIZE_OVERLOAD_MS = 18_000L
+
+    // Read-only zero semantic inputs for Manga Light Colorizer V6 (trained at 512x512).
+    private val MANGA_LIGHT_ZERO_SAM0 = FloatArray(256 * (MANGA_LIGHT_V6_SIDE / 16) * (MANGA_LIGHT_V6_SIDE / 16))
+    private val MANGA_LIGHT_ZERO_SAM1 = FloatArray(256 * (MANGA_LIGHT_V6_SIDE / 32) * (MANGA_LIGHT_V6_SIDE / 32))
+    private val MANGA_LIGHT_ZERO_WD14 = FloatArray(1024)
 
     // Precomputed color-space LUTs eliminate millions of Math.pow / cbrt calls per page in DDColor.
     private val GRAY_TO_LAB_L_LUT =
@@ -195,6 +201,11 @@ object AiColorizeService {
                         val arr = FloatArray(fb.remaining())
                         fb.get(arr)
                         nullTokensData = arr
+                    }
+                    AiUpscaleService.MODEL_MANGA_LIGHT_V6 -> {
+                        val file = File(modelDir, "v6_generator.onnx")
+                        if (!file.isFile) throw IllegalStateException("Manga Light V6 model file is missing")
+                        mainSession = createOrtSession(env, file, preferGpu = true)
                     }
                     AiUpscaleService.MODEL_DDCOLOR_TINY -> {
                         val file = File(modelDir, "ddcolor-tiny-512-mixed.onnx")
@@ -812,11 +823,72 @@ object AiColorizeService {
         return out
     }
 
+    private fun runMangaLightV6(
+        env: OrtEnvironment,
+        session: OrtSession,
+        origRgb: BufferedImage,
+        strength: AiColorizeStrength,
+    ): BufferedImage {
+        val side = MANGA_LIGHT_V6_SIDE
+        val plane = side * side
+        val smallImg = resizeRgb(origRgb, side, side)
+        val smallPixels = rgbPixelsOf(smallImg)
+
+        val lNorm = FloatArray(plane)
+        val lowGrayImg = BufferedImage(side, side, BufferedImage.TYPE_INT_RGB)
+        val lowGrayPixels = (lowGrayImg.raster.dataBuffer as DataBufferInt).data
+        for (i in 0 until plane) {
+            val rgb = smallPixels[i]
+            val gray = 0.299f * ((rgb shr 16) and 0xFF) + 0.587f * ((rgb shr 8) and 0xFF) + 0.114f * (rgb and 0xFF)
+            lNorm[i] = (gray / 127.5f) - 1.0f
+            val gv = gray.roundToInt().coerceIn(0, 255)
+            lowGrayPixels[i] = (gv shl 16) or (gv shl 8) or gv
+        }
+
+        val s0Dim = (side / 16).toLong()
+        val s1Dim = (side / 32).toLong()
+        val rgbData =
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(lNorm), longArrayOf(1, 1, side.toLong(), side.toLong())).use { lT ->
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(MANGA_LIGHT_ZERO_SAM0), longArrayOf(1, 256, s0Dim, s0Dim)).use { s0T ->
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(MANGA_LIGHT_ZERO_SAM1), longArrayOf(1, 256, s1Dim, s1Dim)).use { s1T ->
+                        OnnxTensor.createTensor(env, FloatBuffer.wrap(MANGA_LIGHT_ZERO_WD14), longArrayOf(1, 1024)).use { wdT ->
+                            val feeds =
+                                mapOf(
+                                    "L_bw" to lT,
+                                    "sam_level0" to s0T,
+                                    "sam_level1" to s1T,
+                                    "wd14_embedding" to wdT,
+                                )
+                            session.run(feeds).use { result ->
+                                val outTensor = (result.get("rgb_pred").orElse(null) ?: result[0]) as OnnxTensor
+                                extractFloatArray(outTensor)
+                            }
+                        }
+                    }
+                }
+            }
+
+        val predImg = BufferedImage(side, side, BufferedImage.TYPE_INT_RGB)
+        val predPixels = (predImg.raster.dataBuffer as DataBufferInt).data
+        for (i in 0 until plane) {
+            val r = ((rgbData[i] + 1.0f) * 127.5f).roundToInt().coerceIn(0, 255)
+            val g = ((rgbData[plane + i] + 1.0f) * 127.5f).roundToInt().coerceIn(0, 255)
+            val b = ((rgbData[plane * 2 + i] + 1.0f) * 127.5f).roundToInt().coerceIn(0, 255)
+            predPixels[i] = (r shl 16) or (g shl 8) or b
+        }
+
+        return mergeColorOntoFullRes(origRgb, predImg, lowGrayImg, strength)
+    }
+
     private fun resolveActiveColorizeModelId(requestedModelId: String?): String? {
         val candidateId = requestedModelId?.takeIf { it.isNotBlank() } ?: AiUpscaleService.getActiveColorizeModelId()
         val candidate = AiUpscaleService.findSpec(candidateId)
         if (candidate != null && candidate.kind == AiModelKind.COLORIZE && AiUpscaleService.isModelInstalled(candidate.id)) {
             return candidate.id
+        }
+        val fallbackId = AiUpscaleService.getActiveColorizeModelId()
+        if (AiUpscaleService.findSpec(fallbackId)?.kind == AiModelKind.COLORIZE && AiUpscaleService.isModelInstalled(fallbackId)) {
+            return fallbackId
         }
         return AiUpscaleService.CATALOG.firstOrNull { it.kind == AiModelKind.COLORIZE && AiUpscaleService.isModelInstalled(it.id) }?.id
     }
@@ -840,6 +912,8 @@ object AiColorizeService {
                 }
                 // Warmup pass (compiles DirectML / ORT graph kernels)
                 when (modelId) {
+                    AiUpscaleService.MODEL_MANGA_LIGHT_V6 ->
+                        runMangaLightV6(env, session, synthetic, AiColorizeStrength.BALANCED)
                     AiUpscaleService.MODEL_COLORUNET_MANGA_61M ->
                         runColorUNet(env, session, synthetic, -1, AiColorizeStrength.BALANCED)
                     AiUpscaleService.MODEL_DDCOLOR_TINY ->
@@ -849,6 +923,8 @@ object AiColorizeService {
                 }
                 val startNs = System.nanoTime()
                 when (modelId) {
+                    AiUpscaleService.MODEL_MANGA_LIGHT_V6 ->
+                        runMangaLightV6(env, session, synthetic, AiColorizeStrength.BALANCED)
                     AiUpscaleService.MODEL_COLORUNET_MANGA_61M ->
                         runColorUNet(env, session, synthetic, -1, AiColorizeStrength.BALANCED)
                     AiUpscaleService.MODEL_DDCOLOR_TINY ->
@@ -938,6 +1014,8 @@ object AiColorizeService {
                             val startNs = System.nanoTime()
                             val img =
                                 when (resolvedModelId) {
+                                    AiUpscaleService.MODEL_MANGA_LIGHT_V6 ->
+                                        runMangaLightV6(env, session, origRgb, strength)
                                     AiUpscaleService.MODEL_COLORUNET_MANGA_61M ->
                                         runColorUNet(env, session, origRgb, mangaId, strength)
                                     AiUpscaleService.MODEL_DDCOLOR_TINY ->

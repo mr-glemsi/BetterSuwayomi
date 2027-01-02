@@ -130,11 +130,11 @@ class StorageAndHealthTest {
     }
 
     @Test
-    fun `ai catalog exposes 5 upscale and 4 colorize models with hardware compatibility classification`() {
+    fun `ai catalog exposes 5 upscale and 5 colorize models with hardware compatibility classification`() {
         val upscaleModels = AiUpscaleService.CATALOG.filter { it.kind == AiModelKind.UPSCALE }
         val colorizeModels = AiUpscaleService.CATALOG.filter { it.kind == AiModelKind.COLORIZE }
         assertEquals(5, upscaleModels.size)
-        assertEquals(4, colorizeModels.size)
+        assertEquals(5, colorizeModels.size)
 
         val rtx4060 =
             AiHardwareProfile(
@@ -164,11 +164,13 @@ class StorageAndHealthTest {
         val int8Color = AiUpscaleService.findSpec(AiUpscaleService.MODEL_MANGA_COLOR_V2_INT8)!!
         val ddColor = AiUpscaleService.findSpec(AiUpscaleService.MODEL_DDCOLOR_TINY)!!
         val colorUnet = AiUpscaleService.findSpec(AiUpscaleService.MODEL_COLORUNET_MANGA_61M)!!
+        val mangaLightV6 = AiUpscaleService.findSpec(AiUpscaleService.MODEL_MANGA_LIGHT_V6)!!
 
         assertEquals(AiUpscaleTier.EXCELLENT to true, AiUpscaleService.classifyModelForHardware(janaiSpan, rtx4060))
         assertEquals(AiUpscaleTier.EXCELLENT to true, AiUpscaleService.classifyModelForHardware(janaiDetail, rtx4060))
         assertEquals(AiUpscaleTier.EXCELLENT to true, AiUpscaleService.classifyModelForHardware(ddColor, rtx4060))
         assertEquals(AiUpscaleTier.EXCELLENT to true, AiUpscaleService.classifyModelForHardware(colorUnet, rtx4060))
+        assertEquals(AiUpscaleTier.EXCELLENT to true, AiUpscaleService.classifyModelForHardware(mangaLightV6, rtx4060))
 
         assertEquals(AiUpscaleTier.UNSUPPORTED to false, AiUpscaleService.classifyModelForHardware(janaiDetail, weakIgpu))
         assertEquals(AiUpscaleTier.SLOW to true, AiUpscaleService.classifyModelForHardware(int8Color, weakIgpu))
@@ -229,6 +231,7 @@ class StorageAndHealthTest {
         try {
             val models =
                 listOf(
+                    AiUpscaleService.MODEL_MANGA_LIGHT_V6,
                     AiUpscaleService.MODEL_COLORUNET_MANGA_61M,
                     AiUpscaleService.MODEL_MANGA_COLOR_V2_FP16,
                     AiUpscaleService.MODEL_MANGA_COLOR_V2_INT8,
